@@ -71,11 +71,12 @@ print_banner() {
 
     printf '\n\n%s' "$c_brand"
     cat <<'BANNER'
-FFFFF M   M       FFFFF EEEEE DDDD   OOO  RRRR    A
-F     MM MM       F     E     D   D O   O R   R  A A
-FFFF  M M M       FFFF  EEEE  D   D O   O RRRR  AAAAA
-F     M   M       F     E     D   D O   O R  R  A   A
-F     M   M       F     EEEEE DDDD   OOO  R   R A   A
+███████╗███╗   ███╗      ███████╗███████╗██████╗  ██████╗ ██████╗  █████╗
+██╔════╝████╗ ████║      ██╔════╝██╔════╝██╔══██╗██╔═══██╗██╔══██╗██╔══██╗
+█████╗  ██╔████╔██║█████╗█████╗  █████╗  ██║  ██║██║   ██║██████╔╝███████║
+██╔══╝  ██║╚██╔╝██║╚════╝██╔══╝  ██╔══╝  ██║  ██║██║   ██║██╔══██╗██╔══██║
+██║     ██║ ╚═╝ ██║      ██║     ███████╗██████╔╝╚██████╔╝██║  ██║██║  ██║
+╚═╝     ╚═╝     ╚═╝      ╚═╝     ╚══════╝╚═════╝  ╚═════╝ ╚═╝  ╚═╝╚═╝  ╚═╝
 BANNER
     printf '%s' "$c_reset"
     printf '\n\n%sYour Productive Workstation%s\n\n' \
