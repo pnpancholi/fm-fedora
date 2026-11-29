@@ -1,16 +1,20 @@
 #!/usr/bin/env bash
-# Usage: create-opera-pwa.sh --url <URL> [--name <NAME>] [--out-dir <DIR>]
+# Usage: create-webapp.sh --url <URL> [--name <NAME>] [--out-dir <DIR>]
 #
 # The single implementation of "create a web-app launcher": used by the
 # installer (install/core/05-software-installation.sh) and runnable by hand,
 # so the two can never drift.
 #
-# Opera has no PWA install subsystem (no install prompt, no chrome://apps)
-# and `opera --app=URL` is silently ignored (Omarchy issue #8298, confirmed
-# against Opera 137), so the entry opens the site with `--new-window` into a
-# standalone window instead. The site's favicon is saved next to the icons
-# and referenced by absolute path; if it cannot be fetched, the entry falls
-# back to `Icon=opera` so it never points at a missing file.
+# Browser: Google Chrome in Chromium's app mode (--app=URL), which opens the
+# site as a proper PWA — its own window, no tabs, no address bar. Opera
+# cannot do this: it is Chromium-based but ignores --app= entirely (Omarchy
+# issue #8298, confirmed against Opera 135 and 137: the flag reaches the
+# process and the window still shows Speed Dial), which is why a
+# `--new-window` launcher for Opera turned out to be just another tab.
+#
+# The site's favicon is saved next to the icons and referenced by absolute
+# path; if it cannot be fetched, the entry falls back to `Icon=google-chrome`
+# so it never points at a missing image.
 #
 # `--name` controls both the display name and the file slug; without it the
 # name is derived from the URL.
@@ -53,14 +57,14 @@ ICON_PATH="$ICON_DIR/fm-${SLUG}.png"
 mkdir -p "$OUT_DIR" "$ICON_DIR"
 
 # Icon: best effort. A failed fetch removes any partial file and leaves the
-# `opera` fallback, which the icon theme resolves.
-ICON="opera"
+# `google-chrome` fallback, which the icon theme resolves.
+ICON="google-chrome"
 if curl -fsSL --max-time 15 "${URL%/}/favicon.ico" -o "$ICON_PATH" 2>/dev/null \
     && [[ -s "$ICON_PATH" ]]; then
   ICON="$ICON_PATH"
 else
   rm -f "$ICON_PATH"
-  info "No favicon for $NAME — using the Opera icon"
+  info "No favicon for $NAME — using the Chrome icon"
 fi
 
 # Idempotent: write_config_ensure only rewrites when the content changed, so
@@ -68,13 +72,13 @@ fi
 write_config_ensure "$DESKTOP_FILE" "[Desktop Entry]
 Type=Application
 Name=$NAME
-Comment=$NAME web app (opened by Opera)
-Exec=opera --new-window $URL
+Comment=$NAME web app (Chrome app window)
+Exec=google-chrome --app=\"$URL\" --class=fm-$SLUG
 Icon=$ICON
 Terminal=false
 StartupNotify=true
 Categories=Network;WebBrowser;
-StartupWMClass=opera"
+StartupWMClass=fm-$SLUG"
 
 # Make it visible without a logout. Best effort: the file is already on disk,
 # so a missing update-desktop-database only delays the listing.

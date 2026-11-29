@@ -66,17 +66,18 @@ BLIP_APP_DIR="$HOME/.local/opt/blip"
 BLIP_BIN_LINK="$HOME/.local/bin/blip"
 BLIP_DESKTOP="$HOME/.local/share/applications/net.blip.Blip.desktop"
 
-# Web apps. Creation lives in bin/create-opera-pwa.sh — the single
+# Web apps. Creation lives in bin/create-webapp.sh — the single
 # implementation used by both this module and by hand, so the two can never
 # drift. It writes ~/.local/share/applications/fm-<slug>.desktop for each
-# selected app: Opera has no PWA install subsystem (no install prompt, no
-# chrome://apps) and `opera --app=URL` is silently ignored (Omarchy issue
-# #8298, confirmed against Opera 137), so the entry opens the site with
-# `--new-window` into a standalone window instead.
+# selected app, launching it with `google-chrome --app=URL`: a proper PWA
+# window (no tabs, no address bar). Opera cannot do this even though it is
+# Chromium-based — it ignores `--app=` (Omarchy issue #8298, confirmed on
+# Opera 135/137: the process gets the flag, the window still shows Speed
+# Dial), so a bare Opera launcher just opens another tab.
 #
 # The apps created here are the ones selected by the installer's management
 # and communication survey questions in lib/installer-ui.sh.
-OPERA_APP_DIR="$HOME/.local/share/applications"
+WEBAPP_DIR="$HOME/.local/share/applications"
 
 # name|url — created only for the entries selected by the installer's
 # management and communication questions (FM_ANSWER_MGMT_APPS /
@@ -179,24 +180,24 @@ EOF
 
 # ── Web app helper ──
 #
-# add_opera_webapp <name> <url>
+# add_webapp <name> <url>
 #
-# Thin wrapper over bin/create-opera-pwa.sh — the single implementation that
+# Thin wrapper over bin/create-webapp.sh — the single implementation that
 # writes the launcher entry, so the installer and a hand-run of the helper
 # cannot drift. The wrapper adds only install-run concerns: skip (and record)
-# when Opera is absent, and record a failed creation instead of aborting the
+# when Chrome is absent, and record a failed creation instead of aborting the
 # run.
-add_opera_webapp() {
+add_webapp() {
     local name="$1" url="$2"
 
-    if ! command -v "$OPERA_BIN" >/dev/null 2>&1; then
-        warn "Opera not installed — cannot create web app: \"$name\""
+    if ! command -v "$CHROME_BIN" >/dev/null 2>&1; then
+        warn "Google Chrome not installed — cannot create web app: \"$name\""
         fm_record_failure "$name"
         return 0
     fi
 
-    if ! ui_exec bash "$FM_FEDORA_PATH/bin/create-opera-pwa.sh" \
-        --name "$name" --url "$url" --out-dir "$OPERA_APP_DIR"; then
+    if ! ui_exec bash "$FM_FEDORA_PATH/bin/create-webapp.sh" \
+        --name "$name" --url "$url" --out-dir "$WEBAPP_DIR"; then
         warn "Web app creation failed: $name"
         fm_record_failure "$name"
     fi
@@ -327,7 +328,7 @@ else
         app_url="${entry#*|}"
         case ", $FM_WEB_APPS_MGMT, $FM_WEB_APPS_COMM," in
             *", $app_name,"*)
-                add_opera_webapp "$app_name" "$app_url"
+                add_webapp "$app_name" "$app_url"
                 ;;
             *)
                 info "Web app not selected: $app_name"
@@ -423,7 +424,7 @@ verify_software_installation() {
 
             slug="$(printf '%s' "$app_name" | tr '[:upper:]' '[:lower:]' | tr -c 'a-z0-9' '-')"
             slug="${slug%-}"
-            desktop="$OPERA_APP_DIR/fm-$slug.desktop"
+            desktop="$WEBAPP_DIR/fm-$slug.desktop"
 
             if [[ ! -f "$desktop" ]]; then
                 warn "Web app missing: $desktop"
@@ -435,7 +436,7 @@ verify_software_installation() {
             if [[ -z "$icon_ref" ]]; then
                 warn "Web app has no Icon=: $app_name"
                 failed=1
-            elif [[ "$icon_ref" == "opera" ]]; then
+            elif [[ "$icon_ref" == "google-chrome" ]]; then
                 :   # package-provided fallback; resolved by the icon theme
             elif [[ ! -s "$icon_ref" ]]; then
                 warn "Web app icon missing: $icon_ref"
