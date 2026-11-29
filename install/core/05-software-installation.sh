@@ -7,7 +7,8 @@ set -euo pipefail
 # Answers are saved to ~/.config/fm-fedora/install.conf and sourced before
 # every module, so they are always set by the time we get here.
 #
-# PKG: google-chrome-stable (Google RPM repo), opera-stable (Opera RPM repo),
+# PKG: brave-browser (Brave RPM repo), google-chrome-stable (Google RPM
+#      repo), opera-stable (Opera RPM repo),
 #      obsidian (COPR: kmf/Obsidian), blip (official tarball installer — no RPM)
 # REPO: Fedora default + vendor repos written by this module (left enabled),
 #       plus the kmf/Obsidian COPR (left enabled — see ADR-007)
@@ -40,6 +41,22 @@ OPERA_KEY_FP="6C86BE214648376680CA957B11EE8C00B693A745"
 OPERA_PKG="opera-stable"
 OPERA_BIN="opera"
 
+# Brave: Brave's own RPM repo. Not in Fedora or RPM Fusion. The repo serves
+# several signing keys in one brave-core.asc (the long-lived release key is
+# pinned here so rpm_has_key can match what rpm records; the 2025 keys 47D3…
+# and B2A3… import alongside it).
+# Key: Brave Software, Inc. (brave-core.asc)
+#       DBF1 A116 C220 B8C7 164F 9823 0686 B784 2003 8257
+# Single-quoted on purpose: the baseurl uses dnf's $basearch variable, which
+# must reach the written repo file literally.
+BRAVE_REPO_ID="brave-browser"
+BRAVE_REPO_FILE="/etc/yum.repos.d/brave-browser.repo"
+BRAVE_BASEURL='https://brave-browser-rpm-release.s3.brave.com/$basearch'
+BRAVE_GPGKEY="https://brave-browser-rpm-release.s3.brave.com/brave-core.asc"
+BRAVE_KEY_FP="DBF1A116C220B8C7164F98230686B78420038257"
+BRAVE_PKG="brave-browser"
+BRAVE_BIN="brave-browser"
+
 # Obsidian: no official Fedora RPM exists. Terra shipped one for a few hours
 # on 2026-08-09 and removed it the same day across every branch over
 # redistribution terms, so the only RPM route left is the kmf COPR, which
@@ -69,11 +86,14 @@ BLIP_DESKTOP="$HOME/.local/share/applications/net.blip.Blip.desktop"
 # Web apps. Creation lives in bin/create-webapp.sh — the single
 # implementation used by both this module and by hand, so the two can never
 # drift. It writes ~/.local/share/applications/fm-<slug>.desktop for each
-# selected app, launching it with `google-chrome --app=URL`: a proper PWA
-# window (no tabs, no address bar). Opera cannot do this even though it is
-# Chromium-based — it ignores `--app=` (Omarchy issue #8298, confirmed on
-# Opera 135/137: the process gets the flag, the window still shows Speed
-# Dial), so a bare Opera launcher just opens another tab.
+# selected app, opening it with `brave-browser --app=URL`: a proper PWA
+# window (no tabs, no address bar), plus a named-process symlink
+# (~/.local/bin/pwa-<slug>) and a per-app Brave profile, so each app is
+# identifiable and memory-trackable on its own. Opera cannot do this even
+# though it is Chromium-based — it ignores `--app=` (Omarchy issue #8298,
+# confirmed on Opera 135/137), so a bare Opera launcher just opens another
+# tab. Brave is the web-app host only; the everyday default browser stays
+# Opera.
 #
 # The apps created here are the ones selected by the installer's management
 # and communication survey questions in lib/installer-ui.sh.
@@ -185,13 +205,13 @@ EOF
 # Thin wrapper over bin/create-webapp.sh — the single implementation that
 # writes the launcher entry, so the installer and a hand-run of the helper
 # cannot drift. The wrapper adds only install-run concerns: skip (and record)
-# when Chrome is absent, and record a failed creation instead of aborting the
+# when Brave is absent, and record a failed creation instead of aborting the
 # run.
 add_webapp() {
     local name="$1" url="$2"
 
-    if ! command -v "$CHROME_BIN" >/dev/null 2>&1; then
-        warn "Google Chrome not installed — cannot create web app: \"$name\""
+    if ! command -v "$BRAVE_BIN" >/dev/null 2>&1; then
+        warn "Brave not installed — cannot create web app: \"$name\""
         fm_record_failure "$name"
         return 0
     fi
@@ -250,11 +270,11 @@ fi
 # ==============================================================================
 
 # ── a. Browsers ──
-# Google Chrome and Opera. Neither ships in Fedora's official repos or RPM
-# Fusion, so both get their own vendor RPM repository, left enabled so the
+# Google Chrome, Opera and Brave. None ships in Fedora's official repos or
+# RPM Fusion, so each gets its own vendor RPM repository, left enabled so the
 # browsers keep updating through a normal `dnf upgrade`.
 # Firefox needs nothing: it is already on Fedora Workstation by default.
-# A failure in either one logs `Unable to install software: "<name>"`,
+# A failure in any of them logs `Unable to install software: "<name>"`,
 # is recorded, and the module moves on.
 ui_step
 add_vendor_repo "Google Chrome" "$CHROME_REPO_FILE" "$CHROME_REPO_ID" \
@@ -265,6 +285,11 @@ ui_step
 add_vendor_repo "Opera" "$OPERA_REPO_FILE" "$OPERA_REPO_ID" \
     "$OPERA_BASEURL" "$OPERA_GPGKEY" "$OPERA_KEY_FP" \
     "$OPERA_PKG" "$OPERA_BIN"
+
+ui_step
+add_vendor_repo "Brave" "$BRAVE_REPO_FILE" "$BRAVE_REPO_ID" \
+    "$BRAVE_BASEURL" "$BRAVE_GPGKEY" "$BRAVE_KEY_FP" \
+    "$BRAVE_PKG" "$BRAVE_BIN"
 
 # ── a. Default browser ──
 # Straight after the Opera install, while we know it just landed. Opera is
@@ -411,10 +436,13 @@ verify_software_installation() {
         fi
     done
 
-    # Web apps — check that each selected app has a .desktop and that its
-    # Icon= resolves (the fetched file, or the `opera` fallback).
+    # Web apps — check that each selected app has its .desktop, its
+    # named-process launch symlink (pwa-<slug>), and an Icon= that resolves
+    # when present. An entry without Icon= is intentional: create-webapp.sh
+    # omits the key before it would ever point at a missing file or a
+    # browser icon.
     if [[ "$FM_WEB_APPS_MGMT" != "Skip" || "$FM_WEB_APPS_COMM" != "Skip" ]]; then
-        local slug desktop icon_ref
+        local slug desktop icon_ref pwa_link
         for entry in "${PWA_APPS[@]}"; do
             app_name="${entry%%|*}"
             case ", $FM_WEB_APPS_MGMT, $FM_WEB_APPS_COMM," in
@@ -432,14 +460,19 @@ verify_software_installation() {
                 continue
             fi
 
+            # No Icon= is acceptable (creation warned already); one that is
+            # present must resolve to a real file.
             icon_ref="$(sed -n 's/^Icon=//p' "$desktop" | head -n1)"
-            if [[ -z "$icon_ref" ]]; then
-                warn "Web app has no Icon=: $app_name"
-                failed=1
-            elif [[ "$icon_ref" == "google-chrome" ]]; then
-                :   # package-provided fallback; resolved by the icon theme
-            elif [[ ! -s "$icon_ref" ]]; then
+            if [[ -n "$icon_ref" && ! -s "$icon_ref" ]]; then
                 warn "Web app icon missing: $icon_ref"
+                failed=1
+            fi
+
+            # The launch symlink is what makes each web app its own named
+            # process (pwa-<slug>) for per-app memory tracking.
+            pwa_link="$HOME/.local/bin/pwa-$slug"
+            if [[ ! -L "$pwa_link" ]]; then
+                warn "Web app launch link missing: $pwa_link"
                 failed=1
             fi
 

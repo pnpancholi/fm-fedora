@@ -5,19 +5,29 @@
 # installer (install/core/05-software-installation.sh) and runnable by hand,
 # so the two can never drift.
 #
-# Browser: Google Chrome in Chromium's app mode (--app=URL), which opens the
-# site as a proper PWA — its own window, no tabs, no address bar. Opera
-# cannot do this: it is Chromium-based but ignores --app= entirely (Omarchy
-# issue #8298, confirmed against Opera 135 and 137: the flag reaches the
-# process and the window still shows Speed Dial), which is why a
-# `--new-window` launcher for Opera turned out to be just another tab.
+# Browser: Brave, in Chromium's app mode (--app=URL), which opens the site as
+# a proper PWA — its own bare window, no tabs, no address bar. Opera cannot
+# do this: it is Chromium-based but ignores --app= entirely (Omarchy issue
+# #8298, confirmed against Opera 135/137). Each web app gets, so it can be
+# tracked and restarted on its own:
 #
-# The site's favicon is saved next to the icons and referenced by absolute
-# path; if it cannot be fetched, the entry falls back to `Icon=google-chrome`
-# so it never points at a missing image.
+#   * a NAMED PROCESS — the entry runs Brave through the symlink
+#     ~/.local/bin/pwa-<slug>, so `ps` / the system monitor show `pwa-notion`,
+#     `pwa-linear`, … one clearly-named row each (memory-per-app at a glance);
 #
-# `--name` controls both the display name and the file slug; without it the
-# name is derived from the URL.
+#   * its own PROFILE — --user-data-dir=~/.config/brave-pwa/<slug>, a separate
+#     Brave instance and sign-in context, app-by-app;
+#
+#   * its own WINDOW IDENTITY — --class / StartupWMClass = pwa-<slug>, so the
+#     window is grouped and named as the app, not the browser.
+#
+# The native app logo (Google's 128px icon service for the site's host) is
+# saved next to the icons and referenced by absolute path. If it cannot be
+# fetched, the entry is written WITHOUT an Icon= line (generic launcher icon)
+# — never a Brave/browser icon, never a pointer at a missing image.
+#
+# `--name` drives the display name, desktop filename, process name and
+# profile directory; without it the name is derived from the URL.
 
 set -euo pipefail
 
@@ -51,34 +61,62 @@ fi
 
 SLUG="$(printf '%s' "$NAME" | tr '[:upper:]' '[:lower:]' | tr -c 'a-z0-9' '-')"
 SLUG="${SLUG%-}"
-DESKTOP_FILE="$OUT_DIR/fm-${SLUG}.desktop"
-ICON_PATH="$ICON_DIR/fm-${SLUG}.png"
 
-mkdir -p "$OUT_DIR" "$ICON_DIR"
-
-# Icon: best effort. A failed fetch removes any partial file and leaves the
-# `google-chrome` fallback, which the icon theme resolves.
-ICON="google-chrome"
-if curl -fsSL --max-time 15 "${URL%/}/favicon.ico" -o "$ICON_PATH" 2>/dev/null \
-    && [[ -s "$ICON_PATH" ]]; then
-  ICON="$ICON_PATH"
-else
-  rm -f "$ICON_PATH"
-  info "No favicon for $NAME — using the Chrome icon"
+BRAVE_BIN="brave-browser"
+if ! command -v "$BRAVE_BIN" >/dev/null 2>&1; then
+  error "Brave not found — cannot create web app: $NAME"
+  exit 1
 fi
 
-# Idempotent: write_config_ensure only rewrites when the content changed, so
-# a re-run (or `fm upgrade`) leaves an unchanged entry alone.
-write_config_ensure "$DESKTOP_FILE" "[Desktop Entry]
+DESKTOP_FILE="$OUT_DIR/fm-${SLUG}.desktop"
+ICON_PATH="$ICON_DIR/fm-${SLUG}.png"
+PROFILE_DIR="$HOME/.config/brave-pwa/${SLUG}"
+PWA_LINK="$HOME/.local/bin/pwa-${SLUG}"
+
+mkdir -p "$OUT_DIR" "$ICON_DIR" "$PROFILE_DIR" "$(dirname "$PWA_LINK")"
+
+# Named process: the desktop entry launches Brave via this symlink, so the
+# kernel's process name (comm) becomes `pwa-<slug>` and every app shows as its
+# own clearly-named row in `ps` / the system monitor. ln -sfn keeps the step
+# idempotent and follows a Brave upgrade.
+ln -sfn "$(command -v "$BRAVE_BIN")" "$PWA_LINK"
+
+# Native app icon: best effort. Google's 128px icon service for the site's
+# host; any failure removes any partial file and the entry is written with no
+# Icon= line, so it never points at a missing image or a browser icon.
+ICON_LINE=""
+ICON_HOST="$(printf '%s' "$URL" | sed -E 's~^https?://~~; s~/.*$~~; s/^www\.//')"
+if curl -fsSL --max-time 15 \
+    "https://www.google.com/s2/favicons?domain=${ICON_HOST}&sz=128" \
+    -o "$ICON_PATH" 2>/dev/null && [[ -s "$ICON_PATH" ]]; then
+    ICON_LINE="Icon=$ICON_PATH"
+else
+    rm -f "$ICON_PATH"
+    info "No app icon for $NAME — leaving a generic launcher icon"
+fi
+
+EXEC_LINE="Exec=$PWA_LINK --app=\"$URL\" --user-data-dir=\"$PROFILE_DIR\" --class=pwa-$SLUG --no-first-run --no-default-browser-check"
+COMMENT_LINE="Comment=$NAME web app (Brave app window)"
+
+# Idempotent: write_config_ensure only rewrites when the content changed, so a
+# re-run (or `fm upgrade`) leaves an unchanged entry alone. Built piecewise so
+# a failed icon leaves NO blank line and no Icon= key at all.
+CONTENT="[Desktop Entry]
 Type=Application
 Name=$NAME
-Comment=$NAME web app (Chrome app window)
-Exec=google-chrome --app=\"$URL\" --class=fm-$SLUG
-Icon=$ICON
-Terminal=false
+$COMMENT_LINE
+$EXEC_LINE
+"
+if [[ -n "$ICON_LINE" ]]; then
+    CONTENT+="Icon=$ICON_PATH
+"
+fi
+CONTENT+="Terminal=false
 StartupNotify=true
 Categories=Network;WebBrowser;
-StartupWMClass=fm-$SLUG"
+StartupWMClass=pwa-$SLUG"
+
+write_config_ensure "$DESKTOP_FILE" "$CONTENT"
 
 # Make it visible without a logout. Best effort: the file is already on disk,
 # so a missing update-desktop-database only delays the listing.
