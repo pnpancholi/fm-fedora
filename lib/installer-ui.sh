@@ -425,7 +425,9 @@ ui_save_answers() {
     {
         printf 'FM_ANSWER_DOCK=%q\n' "$FM_ANSWER_DOCK"
         printf 'FM_ANSWER_PASSWORD_MANAGER=%q\n' "$FM_ANSWER_PASSWORD_MANAGER"
-        printf 'FM_ANSWER_DEV=%q\n' "$FM_ANSWER_DEV"
+                printf 'FM_ANSWER_DEV=%q\n' "$FM_ANSWER_DEV"
+        printf 'FM_ANSWER_MGMT_APPS=%q\n' "${FM_ANSWER_MGMT_APPS:-Skip}"
+        printf 'FM_ANSWER_COMM_APPS=%q\n' "${FM_ANSWER_COMM_APPS:-Skip}"
         # Disabled with the question below — nothing reads it while the
         # project-management layer is commented out.
         # printf 'FM_ANSWER_PM=%q\n' "${FM_ANSWER_PM:-Skip}"
@@ -443,6 +445,8 @@ ui_collect_answers() {
     FM_ANSWER_DOCK="no"
     FM_ANSWER_PASSWORD_MANAGER="${FM_ANSWER_PASSWORD_MANAGER:-Zoho Vault}"
     FM_ANSWER_DEV="${FM_ANSWER_DEV:-yes}"
+    FM_ANSWER_MGMT_APPS="${FM_ANSWER_MGMT_APPS:-Skip}"
+    FM_ANSWER_COMM_APPS="${FM_ANSWER_COMM_APPS:-Skip}"
 
     if ui_confirm "Do you prefer a dock on your workstation?" "n"; then
         FM_ANSWER_DOCK="yes"
@@ -475,7 +479,26 @@ ui_collect_answers() {
         FM_ANSWER_DEV="no"
     fi
 
-    # Disabled with the multi-select primitive above: Opera has no PWA
+    # Disabled with the multi-select primitive above: Opera has no PUI
+    # subsystem, so the answer had nothing to drive in module 05. Re-enable
+    # by removing these three lines and the two FM_PM_DISABLED guards.
+    #
+    # FM_ANSWER_PM="Skip"
+    # ui_choose_multi \
+    #     "Which project management tool do you use? (you can select multiple)" \
+    #     "Notion|Linear|Skip"
+    # FM_ANSWER_PM="$UI_ANSWER"
+    
+    # New questions
+    ui_choose_multi \
+        "Let's get your tools - Which management apps do you use? (you can select multiple)" \
+        "Notion|Linear|Skip"
+    FM_ANSWER_MGMT_APPS="$UI_ANSWER"
+    
+    ui_choose_multi \
+        "Let's get your tools - Which communication apps do you use? (you can select multiple)" \
+        "Discord|Slack|Pumble|Twist|Skip"
+    FM_ANSWER_COMM_APPS="$UI_ANSWER"
     # subsystem, so the answer had nothing to drive in module 05. Re-enable
     # by removing these three lines and the two FM_PM_DISABLED guards.
     #

@@ -84,10 +84,15 @@ BLIP_DESKTOP="$HOME/.local/share/applications/net.blip.Blip.desktop"
 
 # name|url — created only for the entries the installer's project-management
 # question put in FM_ANSWER_PM. Add a line here to offer another app.
-# PWA_APPS=(
-#     "Notion|https://www.notion.so"
-#     "Linear|https://linear.app"
-# )
+# PWA_APPS array for web apps
+PWA_APPS=(
+    "Notion|https://www.notion.so"
+    "Linear|https://linear.app"
+    "Discord|https://discord.com"
+    "Slack|https://slack.com"
+    "Pumble|https://pumble.com"
+    "Twist|https://twist.com"
+)
 
 # ── Bookkeeping ──
 # Parallel arrays: one entry per browser we actually tried to install.
