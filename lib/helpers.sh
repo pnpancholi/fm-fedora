@@ -56,7 +56,28 @@ print_banner() {
         return 0
     fi
     FM_BANNER_SHOWN=1
-    printf '\n%sfm-fedora%s — your Fedora box, set up your way.\n\n' \
+
+    # Fall back to a simple line on narrow terminals where block letters
+    # would wrap awkwardly.
+    local cols="${COLUMNS:-}"
+    if ! [[ "$cols" =~ ^[0-9]+$ ]] || (( cols < 50 )); then
+        cols="$(tput cols 2>/dev/null || echo 80)"
+    fi
+    if (( cols < 50 )); then
+        printf '\n%sfm-fedora%s — your Fedora box, set up your way.\n\n' \
+            "$c_brand" "$c_reset"
+        return
+    fi
+
+    printf '\n%s' "$c_brand"
+    cat <<'BANNER'
+█████  █ █       ███  ███  ██    █   ██    █
+█      ███  ███  █    ██   █ █  █ █  █ █  █ █
+██   █ █ █       ██   ███  █ █  █ █  ██   ███
+█    █ █ █       █    █    █ █  █ █  █ █  █ █
+█    █ █ █       █    ███  ██    █   █ █  █ █
+BANNER
+    printf '%s — your Fedora box, set up your way.%s\n\n' \
         "$c_brand" "$c_reset"
 }
 
