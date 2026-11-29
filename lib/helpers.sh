@@ -63,21 +63,22 @@ print_banner() {
     if ! [[ "$cols" =~ ^[0-9]+$ ]] || (( cols < 50 )); then
         cols="$(tput cols 2>/dev/null || echo 80)"
     fi
-    if (( cols < 50 )); then
-        printf '\n%sfm-fedora%s — your Fedora box, set up your way.\n\n' \
+    if (( cols < 74 )); then
+        printf '\n%sfm-fedora%s — Your Productive Workstation\n\n' \
             "$c_brand" "$c_reset"
         return
     fi
 
-    printf '\n%s' "$c_brand"
+    printf '\n\n%s' "$c_brand"
     cat <<'BANNER'
-█████  █ █       ███  ███  ██    █   ██    █
-█      ███  ███  █    ██   █ █  █ █  █ █  █ █
-██   █ █ █       ██   ███  █ █  █ █  ██   ███
-█    █ █ █       █    █    █ █  █ █  █ █  █ █
-█    █ █ █       █    ███  ██    █   █ █  █ █
+FFFFF M   M       FFFFF EEEEE DDDD   OOO  RRRR    A
+F     MM MM       F     E     D   D O   O R   R  A A
+FFFF  M M M       FFFF  EEEE  D   D O   O RRRR  AAAAA
+F     M   M       F     E     D   D O   O R  R  A   A
+F     M   M       F     EEEEE DDDD   OOO  R   R A   A
 BANNER
-    printf '%s — your Fedora box, set up your way.%s\n\n' \
+    printf '%s' "$c_reset"
+    printf '\n\n%sYour Productive Workstation%s\n\n' \
         "$c_brand" "$c_reset"
 }
 
