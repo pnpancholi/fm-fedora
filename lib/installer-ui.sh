@@ -298,9 +298,8 @@ ui_choose() {
 }
 
 # ── Multi-select selector ──
-# Disabled with the project-management question: Opera has no PWA subsystem,
-# so there was nothing for the answer to drive. Kept intact rather than
-# deleted — re-enable by removing the two `FM_PM_DISABLED` guard lines.
+# Active: driven by the installer's survey questions (management and
+# communication apps) and consumed by module 05's web-app category.
 #
 # Same drawing conventions as ui_choose, but any number of options can be
 # selected. An option literally named "Skip" is exclusive: choosing it clears
@@ -311,7 +310,6 @@ ui_choose() {
 # Space or Tab toggles the option under the cursor, j/k or the arrow keys
 # move it, Enter confirms. Digits are deliberately not bound — a short list
 # does not need them, and ui_choose keeps that behaviour for itself.
-: <<'FM_PM_DISABLED'
 ui__multi_line() {
     local text="$1" marked="$2" cursor="$3"
     local box="[ ]"
@@ -418,7 +416,6 @@ ui_choose_multi() {
     fi
     printf '\r\033[2K%s   %s\n' "$prompt" "$UI_ANSWER"
 }
-FM_PM_DISABLED
 
 ui_save_answers() {
     mkdir -p "$(dirname "$FM_UI_ANSWERS")"
@@ -428,9 +425,6 @@ ui_save_answers() {
                 printf 'FM_ANSWER_DEV=%q\n' "$FM_ANSWER_DEV"
         printf 'FM_ANSWER_MGMT_APPS=%q\n' "${FM_ANSWER_MGMT_APPS:-Skip}"
         printf 'FM_ANSWER_COMM_APPS=%q\n' "${FM_ANSWER_COMM_APPS:-Skip}"
-        # Disabled with the question below — nothing reads it while the
-        # project-management layer is commented out.
-        # printf 'FM_ANSWER_PM=%q\n' "${FM_ANSWER_PM:-Skip}"
     } > "$FM_UI_ANSWERS"
 }
 
@@ -479,17 +473,9 @@ ui_collect_answers() {
         FM_ANSWER_DEV="no"
     fi
 
-    # Disabled with the multi-select primitive above: Opera has no PUI
-    # subsystem, so the answer had nothing to drive in module 05. Re-enable
-    # by removing these three lines and the two FM_PM_DISABLED guards.
-    #
-    # FM_ANSWER_PM="Skip"
-    # ui_choose_multi \
-    #     "Which project management tool do you use? (you can select multiple)" \
-    #     "Notion|Linear|Skip"
-    # FM_ANSWER_PM="$UI_ANSWER"
-    
-    # New questions
+    # Collect the apps that drive module 05's web-app category. Both answers
+    # are comma-joined ("Notion, Linear") or "Skip"; module 05 tests
+    # membership against a padded copy so "Notion" cannot match a substring.
     ui_choose_multi \
         "Let's get your tools - Which management apps do you use? (you can select multiple)" \
         "Notion|Linear|Skip"
@@ -499,14 +485,6 @@ ui_collect_answers() {
         "Let's get your tools - Which communication apps do you use? (you can select multiple)" \
         "Discord|Slack|Pumble|Twist|Skip"
     FM_ANSWER_COMM_APPS="$UI_ANSWER"
-    # subsystem, so the answer had nothing to drive in module 05. Re-enable
-    # by removing these three lines and the two FM_PM_DISABLED guards.
-    #
-    # FM_ANSWER_PM="Skip"
-    # ui_choose_multi \
-    #     "Which project management tool do you use? (you can select multiple)" \
-    #     "Notion|Linear|Skip"
-    # FM_ANSWER_PM="$UI_ANSWER"
 
     ui_save_answers
     printf '\n'

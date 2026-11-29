@@ -2,7 +2,8 @@
 set -euo pipefail
 
 # User software layer: acts on the answers collected by ui_collect_answers
-# (dock / password manager / dev intent), plus the General Software categories.
+# (dock / password manager / dev intent / web apps), plus the General Software
+# categories.
 # Answers are saved to ~/.config/fm-fedora/install.conf and sourced before
 # every module, so they are always set by the time we get here.
 #
@@ -65,25 +66,21 @@ BLIP_APP_DIR="$HOME/.local/opt/blip"
 BLIP_BIN_LINK="$HOME/.local/bin/blip"
 BLIP_DESKTOP="$HOME/.local/share/applications/net.blip.Blip.desktop"
 
-# Web apps — disabled. Opera has no PWA subsystem: no install prompt, no
-# chrome://apps, and `opera --app=URL` is silently ignored (Omarchy issue
-# #8298, confirmed against Opera 137: the flag reaches the process, the
-# window still shows Speed Dial). Without an install path there is nothing
-# for the installer's project-management question to create, so the question
-# and this category are both commented out together.
+# Web apps. Creation lives in bin/create-opera-pwa.sh — the single
+# implementation used by both this module and by hand, so the two can never
+# drift. It writes ~/.local/share/applications/fm-<slug>.desktop for each
+# selected app: Opera has no PWA install subsystem (no install prompt, no
+# chrome://apps) and `opera --app=URL` is silently ignored (Omarchy issue
+# #8298, confirmed against Opera 137), so the entry opens the site with
+# `--new-window` into a standalone window instead.
 #
-# Re-enable: uncomment the constants below, remove the FM_PM_DISABLED guard
-# around add_opera_webapp, restore the "# b. Web apps" block and its verify
-# section, and uncomment the question in lib/installer-ui.sh.
-#
-# `--new-window` is the flag Omarchy settled on after testing `--app=`; a bare
-# URL would land as a tab in whatever Opera window is already open.
-# OPERA_PWA_EXEC="--new-window"
-# OPERA_APP_DIR="$HOME/.local/share/applications"
-# OPERA_ICON_DIR="$HOME/.local/share/icons"
+# The apps created here are the ones selected by the installer's management
+# and communication survey questions in lib/installer-ui.sh.
+OPERA_APP_DIR="$HOME/.local/share/applications"
 
-# name|url — created only for the entries the installer's project-management
-# question put in FM_ANSWER_PM. Add a line here to offer another app.
+# name|url — created only for the entries selected by the installer's
+# management and communication questions (FM_ANSWER_MGMT_APPS /
+# FM_ANSWER_COMM_APPS). Add a line here to offer another app.
 # PWA_APPS array for web apps
 PWA_APPS=(
     "Notion|https://www.notion.so"
@@ -181,26 +178,16 @@ EOF
 }
 
 # ── Web app helper ──
-# Disabled with the category below — guarded by FM_PM_DISABLED rather than
-# deleted, so re-enabling is two lines instead of a rewrite.
 #
 # add_opera_webapp <name> <url>
 #
-# Writes ~/.local/share/applications/fm-<slug>.desktop so the site shows up
-# in the launcher and the overview as its own app. Uses write_config_ensure,
-# so a re-run only rewrites when the content actually changed.
-#
-# Icon: best effort. The site's favicon is pulled to ~/.local/share/icons/
-# and referenced by absolute path; any failure removes the file and falls
-# back to `Icon=opera` so the desktop entry never points at a missing image.
-: <<'FM_PM_DISABLED'
+# Thin wrapper over bin/create-opera-pwa.sh — the single implementation that
+# writes the launcher entry, so the installer and a hand-run of the helper
+# cannot drift. The wrapper adds only install-run concerns: skip (and record)
+# when Opera is absent, and record a failed creation instead of aborting the
+# run.
 add_opera_webapp() {
     local name="$1" url="$2"
-    local slug desktop icon_path icon_ref
-    slug="$(printf '%s' "$name" | tr '[:upper:]' '[:lower:]' | tr -c 'a-z0-9' '-')"
-    slug="${slug%-}"
-    desktop="$OPERA_APP_DIR/fm-$slug.desktop"
-    icon_path="$OPERA_ICON_DIR/fm-$slug.png"
 
     if ! command -v "$OPERA_BIN" >/dev/null 2>&1; then
         warn "Opera not installed — cannot create web app: \"$name\""
@@ -208,38 +195,12 @@ add_opera_webapp() {
         return 0
     fi
 
-    icon_ref="opera"
-    mkdir -p "$OPERA_APP_DIR" "$OPERA_ICON_DIR"
-    if curl -fsSL --max-time 15 "$url/favicon.ico" -o "$icon_path" 2>/dev/null \
-        && [[ -s "$icon_path" ]]; then
-        icon_ref="$icon_path"
-    else
-        rm -f "$icon_path"
-        info "No favicon for $name — using the Opera icon"
+    if ! ui_exec bash "$FM_FEDORA_PATH/bin/create-opera-pwa.sh" \
+        --name "$name" --url "$url" --out-dir "$OPERA_APP_DIR"; then
+        warn "Web app creation failed: $name"
+        fm_record_failure "$name"
     fi
-
-    # Unconditional: write_config_ensure reports and never fails, so there is
-    # nothing to guard — a failure here would be a permissions problem that
-    # the verify pass catches as a missing file.
-    write_config_ensure "$desktop" "[Desktop Entry]
-Type=Application
-Name=$name
-Comment=$name web app (opened by Opera)
-Exec=$OPERA_BIN $OPERA_PWA_EXEC $url
-Icon=$icon_ref
-Terminal=false
-StartupNotify=true
-Categories=Network;WebBrowser;
-StartupWMClass=opera"
-
-    # Make it visible without a logout. Best effort: the file is already on
-    # disk, so a missing update-desktop-database only delays the listing.
-    if command -v update-desktop-database >/dev/null 2>&1; then
-        ui_exec update-desktop-database "$OPERA_APP_DIR" || true
-    fi
-    info "Web app created: $name → $desktop"
 }
-FM_PM_DISABLED
 
 # ── Answers ──
 # ui_collect_answers runs before every module and exports these; the saved
@@ -249,9 +210,10 @@ FM_DOCK="${FM_ANSWER_DOCK:-no}"
 FM_PASSWORD_MANAGER="${FM_ANSWER_PASSWORD_MANAGER:-Zoho Vault}"
 FM_DEV="${FM_ANSWER_DEV:-no}"
 # Set by ui_choose_multi; "Skip" when nothing was picked or the question was
-# never asked (e.g. sourcing this module on its own). Disabled with the
-# project-management layer — nothing reads it while that layer is off.
-# FM_PM="${FM_ANSWER_PM:-Skip}"
+# never asked (e.g. sourcing this module on its own). Comma-joined when
+# several apps were selected, e.g. "Notion, Linear".
+FM_WEB_APPS_MGMT="${FM_ANSWER_MGMT_APPS:-Skip}"
+FM_WEB_APPS_COMM="${FM_ANSWER_COMM_APPS:-Skip}"
 
 # ── 1. Dock ──
 # TODO: implement per guidance. Skipped for now — the answer is only read
@@ -281,7 +243,7 @@ fi
 # the module reads as a checklist rather than a pile of dnf lines.
 #
 #   a. Browsers
-#   b. Web apps — disabled (Opera has no PWA subsystem; see note above)
+#   b. Web apps
 #   c. Notes (Obsidian)
 #   d. File sharing (Blip)
 # ==============================================================================
@@ -339,37 +301,40 @@ else
     fi
 fi
 
-# ── b. Web apps — disabled ──
-# Commented out together with the question that fed it: Opera cannot install
-# PWAs (no install prompt, no chrome://apps, `--app=` ignored), so the only
-# thing the answer could produce was a windowed shortcut with an address bar
-# — a launcher, not a web app. The category returns when there is a browser
-# here that can actually install one.
-#
-# Only the apps the project-management question selected would be created.
-# The answer arrives comma-joined ("Notion, Linear") or as "Skip", so
-# membership is tested against a padded copy of it rather than a substring
-# match — otherwise "Notion" would also match inside an unrelated name.
+# ── b. Web apps ──
+# Only the apps selected in the management and communication survey questions
+# are created. Each answer arrives comma-joined ("Notion, Linear") or as
+# "Skip", so membership is tested against a padded copy of it rather than a
+# substring match — otherwise "Notion" would also match inside an unrelated
+# name. Both answers are padded into one haystack, so an app selected in both
+# categories is created only once.
 #
 # One ui_step for the whole category: the loop is data-driven, and a step
 # per app would make the total depend on how many the user picked.
-# ui_step
-# if [[ "$FM_PM" == "Skip" ]]; then
-#     info "Web apps skipped (answer: Skip)"
-# else
-#     for entry in "${PWA_APPS[@]}"; do
-#         app_name="${entry%%|*}"
-#         app_url="${entry#*|}"
-#         case ", $FM_PM," in
-#             *", $app_name,"*)
-#                 add_opera_webapp "$app_name" "$app_url"
-#                 ;;
-#             *)
-#                 info "Web app not selected: $app_name"
-#                 ;;
-#         esac
-#     done
-# fi
+ui_step
+FM_WEB_APPS_ENABLED=0
+for ans in "$FM_WEB_APPS_MGMT" "$FM_WEB_APPS_COMM"; do
+    if [[ "$ans" != "Skip" ]]; then
+        FM_WEB_APPS_ENABLED=1
+        break
+    fi
+done
+if (( FM_WEB_APPS_ENABLED == 0 )); then
+    info "Web apps skipped (no apps selected)"
+else
+    for entry in "${PWA_APPS[@]}"; do
+        app_name="${entry%%|*}"
+        app_url="${entry#*|}"
+        case ", $FM_WEB_APPS_MGMT, $FM_WEB_APPS_COMM," in
+            *", $app_name,"*)
+                add_opera_webapp "$app_name" "$app_url"
+                ;;
+            *)
+                info "Web app not selected: $app_name"
+                ;;
+        esac
+    done
+fi
 
 # ── c. Notes ──
 # Obsidian. enable_copr_try rather than enable_copr: the COPR publishes one
@@ -445,46 +410,45 @@ verify_software_installation() {
         fi
     done
 
-    # Web apps — disabled with the category above. Would check that each
-    # selected app has a .desktop and that its Icon= resolves (the fetched
-    # file, or the `opera` fallback).
-    # if [[ "$FM_PM" != "Skip" ]]; then
-    #     local slug desktop icon_ref
-    #     for entry in "${PWA_APPS[@]}"; do
-    #         app_name="${entry%%|*}"
-    #         case ", $FM_PM," in
-    #             *", $app_name,"*) ;;
-    #             *) continue ;;
-    #         esac
-    #
-    #         slug="$(printf '%s' "$app_name" | tr '[:upper:]' '[:lower:]' | tr -c 'a-z0-9' '-')"
-    #         slug="${slug%-}"
-    #         desktop="$OPERA_APP_DIR/fm-$slug.desktop"
-    #
-    #         if [[ ! -f "$desktop" ]]; then
-    #             warn "Web app missing: $desktop"
-    #             failed=1
-    #             continue
-    #         fi
-    #
-    #         icon_ref="$(sed -n 's/^Icon=//p' "$desktop" | head -n1)"
-    #         if [[ -z "$icon_ref" ]]; then
-    #             warn "Web app has no Icon=: $app_name"
-    #             failed=1
-    #         elif [[ "$icon_ref" == "opera" ]]; then
-    #             :   # package-provided fallback; resolved by the icon theme
-    #         elif [[ ! -s "$icon_ref" ]]; then
-    #             warn "Web app icon missing: $icon_ref"
-    #             failed=1
-    #         fi
-    #
-    #         if command -v desktop-file-validate >/dev/null 2>&1 \
-    #             && ! desktop-file-validate "$desktop" >/dev/null 2>&1; then
-    #             warn "desktop-file-validate failed: $desktop"
-    #             failed=1
-    #         fi
-    #     done
-    # fi
+    # Web apps — check that each selected app has a .desktop and that its
+    # Icon= resolves (the fetched file, or the `opera` fallback).
+    if [[ "$FM_WEB_APPS_MGMT" != "Skip" || "$FM_WEB_APPS_COMM" != "Skip" ]]; then
+        local slug desktop icon_ref
+        for entry in "${PWA_APPS[@]}"; do
+            app_name="${entry%%|*}"
+            case ", $FM_WEB_APPS_MGMT, $FM_WEB_APPS_COMM," in
+                *", $app_name,"*) ;;
+                *) continue ;;
+            esac
+
+            slug="$(printf '%s' "$app_name" | tr '[:upper:]' '[:lower:]' | tr -c 'a-z0-9' '-')"
+            slug="${slug%-}"
+            desktop="$OPERA_APP_DIR/fm-$slug.desktop"
+
+            if [[ ! -f "$desktop" ]]; then
+                warn "Web app missing: $desktop"
+                failed=1
+                continue
+            fi
+
+            icon_ref="$(sed -n 's/^Icon=//p' "$desktop" | head -n1)"
+            if [[ -z "$icon_ref" ]]; then
+                warn "Web app has no Icon=: $app_name"
+                failed=1
+            elif [[ "$icon_ref" == "opera" ]]; then
+                :   # package-provided fallback; resolved by the icon theme
+            elif [[ ! -s "$icon_ref" ]]; then
+                warn "Web app icon missing: $icon_ref"
+                failed=1
+            fi
+
+            if command -v desktop-file-validate >/dev/null 2>&1 \
+                && ! desktop-file-validate "$desktop" >/dev/null 2>&1; then
+                warn "desktop-file-validate failed: $desktop"
+                failed=1
+            fi
+        done
+    fi
 
     # Obsidian — only checked when the Notes category above actually reached
     # the install, so a COPR that never enabled is reported once, by
