@@ -5,8 +5,15 @@
 # firefoxpwa is Mozilla's official mechanism for running a site as a
 # standalone app on Linux. It ships a private, patched Firefox runtime whose
 # windows have no tab strip and no address bar — the same native feel that
-# Chromium's --app= gives — and it keeps every web app in one shared
-# profile, so a single sign-in covers all of them.
+# Chromium's --app= gives — and it keeps every web app in one profile, so a
+# single sign-in covers all of them.
+#
+# The apps this project creates all live in a dedicated profile
+# (FIREFOXPWA_PROFILE_NAME) rather than the tool's default one. The reason is
+# the address-bar preference below: it is profile-wide, so scoping "never show
+# the address bar" to the script-managed apps means putting them in their own
+# profile. The regular Firefox and any PWA installed by hand or by the
+# PWAsForFirefox extension keep the default profile and its default behaviour.
 #
 # The tool is not packaged in Fedora (nothing in Fedora, RPM Fusion, Terra or
 # any COPR), so it is installed from the upstream GitHub release: pinned by
@@ -28,6 +35,28 @@ FIREFOXPWA_REPO="filips123/PWAsForFirefox"
 FIREFOXPWA_BASE_URL="https://github.com/${FIREFOXPWA_REPO}/releases/download/${FIREFOXPWA_TAG}"
 FIREFOXPWA_PKG="firefoxpwa"
 FIREFOXPWA_BIN="firefoxpwa"
+
+# The dedicated profile every script-managed web app is installed into. One
+# shared profile, so a single sign-in still covers every app (ADR-009).
+FIREFOXPWA_PROFILE_NAME="fm-webapps"
+FIREFOXPWA_PROFILE_DESC="fm-fedora web apps"
+
+# The tool's default profile. Every app used to land here, and an index entry
+# with no profile_id is one of those older ones — the marker the migration
+# keys off.
+FIREFOXPWA_DEFAULT_PROFILE_ID="00000000000000000000000000"
+
+# The managed block in the profile's user.js that hides the address bar.
+#
+# firefoxpwa.displayUrlBar is an integer: 0 = show when out of scope (the
+# tool's default), 1 = never show, 2 = always show. The public docs say "2 =
+# never"; the docs are stale and the tool's own UserChrome (browser.sys.mjs /
+# chrome.sys.mjs) is authoritative: 1 is the value we want. The pref is read
+# only by the tool's UserChrome, which is loaded into firefoxpwa profiles
+# only, so a regular Firefox profile can never be affected.
+FIREFOXPWA_URL_BAR_PREF="firefoxpwa.displayUrlBar"
+FIREFOXPWA_URL_BAR_HIDDEN="1"
+FIREFOXPWA_URL_BAR_MARKER="// fm-fedora: web-app address bar (managed block — do not edit)"
 
 # SHA-256 of the upstream RPM, per architecture. An architecture that is not
 # listed here is refused rather than installed unverified. Bumping the version
@@ -165,6 +194,183 @@ firefoxpwa_runtime_install() {
     return 1
 }
 
+# ── Profiles ──
+#
+# Every script-managed web app is installed into one dedicated profile,
+# FIREFOXPWA_PROFILE_NAME, rather than the tool's default profile. The
+# address-bar preference is profile-wide, so a profile of our own is what
+# scopes "never show the address bar" to the apps we create and leaves the
+# regular Firefox and hand-installed PWAs alone (ADR-009).
+#
+# firefoxpwa profile list is block-formatted; the number of = is a fill, so
+# the name is whatever sits between them:
+#
+#   ========================= fm-webapps =========================
+#   Description: fm-fedora web apps
+#   ID: 01J...
+#
+# so the id of a profile is the ID: line under its ===== name ===== header.
+
+# firefoxpwa_profile_id — the id of the profile called FIREFOXPWA_PROFILE_NAME.
+# Prints nothing and returns non-zero when the profile does not exist.
+firefoxpwa_profile_id() {
+    local id
+
+    if ! command -v "$FIREFOXPWA_BIN" >/dev/null 2>&1; then
+        return 1
+    fi
+
+    id="$("$FIREFOXPWA_BIN" profile list 2>/dev/null | awk -v want="$FIREFOXPWA_PROFILE_NAME" '
+        /^=+ .+ =+$/ {
+            name = $0
+            sub(/^=+[[:space:]]+/, "", name)
+            sub(/[[:space:]]+=+$/, "", name)
+            next
+        }
+        /^ID: / {
+            if (name == want) {
+                print substr($0, 5)
+                exit
+            }
+        }
+    ' || true)"
+
+    [[ -n "$id" ]] || return 1
+    printf '%s\n' "$id"
+}
+
+# firefoxpwa_profile_dir <id> — the profile's directory under the tool's data
+# home. Prints the path only; it does not create it (see ensure below), so it
+# is safe to use on a profile that may not be there.
+firefoxpwa_profile_dir() {
+    printf '%s\n' "${XDG_DATA_HOME:-$HOME/.local/share}/firefoxpwa/profiles/$1"
+}
+
+# firefoxpwa_profile_dir_ensure <id> — the profile's directory, created if it
+# is not there yet.
+#
+# `profile create` does not create the directory — the tool only makes it when
+# the profile is patched, which happens at the first web-app launch, or when a
+# `--template` is copied in. Creating it here means the user.js that hides the
+# address bar is already in place when the tool first patches the profile.
+firefoxpwa_profile_dir_ensure() {
+    local dir
+    dir="$(firefoxpwa_profile_dir "$1")"
+    mkdir -p "$dir"
+    printf '%s\n' "$dir"
+}
+
+# firefoxpwa_profile_ensure — the id of FIREFOXPWA_PROFILE_NAME, created if it
+# does not exist yet.
+#
+# An optional template directory may be passed as the first argument; when it
+# is given, `profile create` copies its contents into the new profile, which
+# is how an existing install carries its cookies and logins across during the
+# migration. The template is only used when the profile is actually created.
+#
+# Prints only the id, so the caller can capture it; it logs nothing itself.
+# Returns non-zero when the profile cannot be found or created.
+firefoxpwa_profile_ensure() {
+    local template="${1:-}"
+    local id output rc=0
+
+    id="$(firefoxpwa_profile_id || true)"
+    if [[ -n "$id" ]]; then
+        printf '%s\n' "$id"
+        return 0
+    fi
+
+    if [[ -n "$template" ]]; then
+        output="$("$FIREFOXPWA_BIN" profile create \
+            --name "$FIREFOXPWA_PROFILE_NAME" \
+            --description "$FIREFOXPWA_PROFILE_DESC" \
+            --template "$template" 2>&1)" || rc=$?
+    else
+        output="$("$FIREFOXPWA_BIN" profile create \
+            --name "$FIREFOXPWA_PROFILE_NAME" \
+            --description "$FIREFOXPWA_PROFILE_DESC" 2>&1)" || rc=$?
+    fi
+
+    if (( rc != 0 )); then
+        warn "Could not create the firefoxpwa profile: $FIREFOXPWA_PROFILE_NAME"
+        [[ -n "$output" ]] && warn "  $output"
+        return 1
+    fi
+
+    # `profile create` prints the new id, but its exact shape is the tool's
+    # business. Read the id back from `profile list` first, and only fall back
+    # to scraping the create output when the profile is not listed yet.
+    id="$(firefoxpwa_profile_id || true)"
+    if [[ -z "$id" ]]; then
+        id="$(printf '%s\n' "$output" | grep -oE '[0-9A-HJKMNP-TV-Z]{26}' | head -n1 || true)"
+    fi
+    if [[ -z "$id" ]]; then
+        warn "Created the firefoxpwa profile but could not determine its id"
+        return 1
+    fi
+
+    # The template copy (when there is one) has already made the directory;
+    # without a template, make it now so the pref has somewhere to live.
+    firefoxpwa_profile_dir_ensure "$id" >/dev/null
+
+    # Logged through the caller, not here: stdout carries the return value.
+    printf '%s\n' "$id"
+}
+
+# firefoxpwa_url_bar_hide <id> — hide the address bar in the profile <id>.
+#
+# Writes (or updates) a marked block in the profile's user.js. The pref lives
+# in the *default* branch of firefoxpwa's own code (xPref.set with the default
+# flag), so a user.js value wins. Only the managed block is rewritten; any
+# other user.js content is left alone, so a re-run is idempotent.
+firefoxpwa_url_bar_hide() {
+    local id="$1" dir user_js kept wanted
+
+    [[ -n "$id" ]] || return 1
+    dir="$(firefoxpwa_profile_dir_ensure "$id")" || return 1
+    user_js="$dir/user.js"
+
+    # Drop any previous copy of the managed block — the marker line together
+    # with the single user_pref line under it — and keep the rest verbatim, so
+    # a user.js the user has edited is not disturbed.
+    kept=""
+    if [[ -f "$user_js" ]]; then
+        kept="$(awk -v marker="$FIREFOXPWA_URL_BAR_MARKER" '
+            $0 == marker { skip = 1; next }
+            skip == 1 { skip = 0; next }
+            { print }
+        ' "$user_js" 2>/dev/null || true)"
+    fi
+
+    wanted="$(printf '%s\nuser_pref("%s", %s);\n' \
+        "$FIREFOXPWA_URL_BAR_MARKER" "$FIREFOXPWA_URL_BAR_PREF" "$FIREFOXPWA_URL_BAR_HIDDEN")"
+    if [[ -n "$kept" ]]; then
+        wanted="${kept}"$'\n'"${wanted}"
+    fi
+
+    # Nothing to do when the file is already exactly what we would write, so a
+    # re-run does not touch the mtime. Command substitution drops the trailing
+    # newline it reads, so compare against the same form.
+    if [[ -f "$user_js" && "$(cat "$user_js")" == "$wanted" ]]; then
+        return 0
+    fi
+
+    printf '%s\n' "$wanted" > "$user_js"
+    return 0
+}
+
+# firefoxpwa_url_bar_hidden <id> — true when the managed block is present with
+# the hidden value. Used by the verification pass.
+firefoxpwa_url_bar_hidden() {
+    local id="$1" user_js
+
+    [[ -n "$id" ]] || return 1
+    user_js="$(firefoxpwa_profile_dir "$id")/user.js"
+    [[ -f "$user_js" ]] || return 1
+
+    grep -qF "user_pref(\"${FIREFOXPWA_URL_BAR_PREF}\", ${FIREFOXPWA_URL_BAR_HIDDEN});" "$user_js" 2>/dev/null
+}
+
 # ── The tool's own store ──
 #
 # firefoxpwa keeps its record of the profiles and the web apps in a JSON file
@@ -177,33 +383,30 @@ firefoxpwa_store_path() {
     printf '%s\n' "${XDG_DATA_HOME:-$HOME/.local/share}/firefoxpwa/config.json"
 }
 
-# firefoxpwa_store_summary — "profile_count<TAB>site_id…" for the shared
-# profile, one line.
+# firefoxpwa_store_sites <profile_id> — every web app id the tool records in
+# that profile, one per line.
 #
-# The profile count is -1 when the store is missing or unreadable, so that a
-# broken store is not mistaken for a store with no profiles.
-firefoxpwa_store_summary() {
+# Returns non-zero (printing nothing) when the store is missing or unreadable,
+# so a broken store is not mistaken for a profile with no apps. An empty
+# profile prints nothing and returns 0 — the caller can tell that apart from a
+# store it could not read.
+firefoxpwa_store_sites() {
     local store
     store="$(firefoxpwa_store_path)"
 
     "$PWA_PYTHON" -c '
 import json, sys
 
+profile_id = sys.argv[1]
 try:
-    with open(sys.argv[1]) as handle:
+    with open(sys.argv[2]) as handle:
         store = json.load(handle)
 except Exception:
-    print(-1)
-    sys.exit(0)
+    sys.exit(1)
 
 profiles = store.get("profiles") or {}
-print(len(profiles), end="\t")
-
-# The shared profile is the only one there should be. If there is more than
-# one, the apps are split and there is no single list of their ids.
-if len(profiles) == 1:
-    for profile in profiles.values():
-        for site in profile.get("sites") or []:
-            print(site)
-' "$store" 2>/dev/null
+profile = profiles.get(profile_id) or {}
+for site in profile.get("sites") or []:
+    print(site)
+' "$1" "$store" 2>/dev/null
 }

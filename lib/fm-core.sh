@@ -10,7 +10,7 @@ Commands:
   upgrade    Re-run install modules (pull latest, apply changes)
   inspect    Verify system state (packages, configs, services)
   uninstall  Remove fm-fedora packages, COPRs, and configs
-  webapp     Manage web apps (Firefox app windows, one shared profile)
+  webapp     Manage web apps (Firefox app windows, one shared profile, no address bar)
 
 Run 'fm <command> --help' for more info.
 EOF
@@ -20,7 +20,8 @@ EOF
 #
 # Web apps run on Firefox through PWAsForFirefox (firefoxpwa): each site gets
 # its own window with no tab strip and no address bar, and all of them share
-# one profile, so a single sign-in covers every app.
+# one dedicated profile (fm-webapps), so a single sign-in covers every app.
+# The address bar is never shown, even for out-of-scope links.
 #
 # The implementation lives in lib/pwa/ — the manifest, the icons, the index
 # and the pinned tool, all in one place. This file only parses arguments and
@@ -39,9 +40,9 @@ Commands:
   remove <NAME>               Remove a web app
 
 Web apps run on Firefox in one shared profile: sign in once and every app is
-signed in. A site that publishes a web app manifest is installed from it; one
-that does not is installed from a manifest built for it, so both end up as
-their own window with their own icon.
+signed in, and the address bar is never shown. A site that publishes a web app
+manifest is installed from it; one that does not is installed from a manifest
+built for it, so both end up as their own window with their own icon.
 EOF
 }
 

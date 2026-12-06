@@ -14,6 +14,14 @@
 # its own window with no tab strip and no address bar, and all of them share
 # one profile, so a single sign-in covers every app.
 #
+# That one profile is a dedicated one (FIREFOXPWA_PROFILE_NAME), not the
+# tool's default. The address-bar preference is profile-wide, so a profile of
+# our own is what keeps "never show the address bar" scoped to the apps
+# created here and leaves the regular Firefox and hand-installed PWAs on the
+# tool's default behaviour. Apps created before that change are migrated on
+# the next run: reinstalled into the dedicated profile, then removed from the
+# default one.
+#
 # Two routes, chosen per site by whether it publishes a web app manifest:
 #
 #   A. it does — the manifest is found and handed over, so the app gets the
@@ -141,63 +149,92 @@ pwa_refresh_desktop_database() {
     fi
 }
 
-# ── pwa_create ──
+# ── The dedicated profile ──
 
-# pwa_create <url> [name]
+# The profile the current install works against. Set by pwa_profile_prepare.
+PWA_PROFILE_ID=""
+
+# pwa_profile_in_use <dir> — true when a web app is running off this profile.
 #
-# Installs a site as a standalone app window. Returns 0 when the app was
-# created or was already installed, 1 on failure.
-pwa_create() {
-    local url="${1:-}" name="${2:-}"
-    local index_file site_id manifest_url manifest_body final_name
-    local install_manifest icons icon_count output rc=0
+# Firefox marks a profile it is using with a `lock` symlink whose target ends
+# in the owning process id. That is the signal the tool itself relies on, and
+# it survives the tool being several processes deep (the window is the
+# patched Firefox runtime, not a process named `firefoxpwa`).
+#
+# A lock whose process is gone is a stale lock — a crash, not a running app —
+# so it does not count.
+pwa_profile_in_use() {
+    local dir="$1" lock target pid
 
-    if [[ -z "$url" ]]; then
-        error "Usage: pwa_create <url> [name]"
+    [[ -n "$dir" && -d "$dir" ]] || return 1
+    lock="$dir/lock"
+    [[ -e "$lock" || -L "$lock" ]] || return 1
+
+    target="$(readlink "$lock" 2>/dev/null || true)"
+    pid="${target##*:}"
+    pid="${pid#+}"
+    if [[ "$pid" =~ ^[0-9]+$ ]] && kill -0 "$pid" 2>/dev/null; then
+        return 0
+    fi
+
+    return 1
+}
+
+# pwa_profile_prepare [template_dir] — make the dedicated profile ready.
+#
+# Creates FIREFOXPWA_PROFILE_NAME when it is not there yet and writes the
+# address-bar preference into it. Sets PWA_PROFILE_ID. Returns non-zero when
+# either step fails: an app in the wrong profile, or one that shows the
+# address bar, is worse than a clear error.
+pwa_profile_prepare() {
+    local template="${1:-}" id existed=1
+
+    [[ -n "$(firefoxpwa_profile_id || true)" ]] || existed=0
+
+    id="$(firefoxpwa_profile_ensure "$template")" || return 1
+    firefoxpwa_url_bar_hide "$id" || {
+        warn "Could not write the address-bar preference into profile ${id}"
         return 1
-    fi
+    }
 
-    if ! command -v "$FIREFOXPWA_BIN" >/dev/null 2>&1; then
-        error "firefoxpwa not found — cannot create web app: ${name:-$url}"
-        return 1
-    fi
+    (( existed )) || info "Created firefoxpwa profile: $FIREFOXPWA_PROFILE_NAME ($id)"
 
-    mkdir -p "$PWA_APPS_DIR" "$PWA_INDEX_DIR"
+    PWA_PROFILE_ID="$id"
+    return 0
+}
 
-    # Already installed? Checked before anything else, and before any network
-    # request: an app that is already there needs no work, and a re-run of
-    # the installer must not depend on the site still answering.
-    #
-    # `site update` would re-download the manifest and every icon in it, and
-    # fail the whole update if any single one of those requests fails — which
-    # would turn a re-run into a broken app over a transient network error.
-    index_file="$(pwa_index_find "$url" || true)"
-    if [[ -n "$index_file" ]]; then
-        site_id="$(pwa_index_get "$index_file" site_id)"
+# ── The install itself ──
 
-        # An entry with no icons key was written before the built manifest
-        # carried icons and the tool was given a browser user agent. Such an
-        # app was created without a real icon — the tool fell back to one
-        # generated from the app name. It is created again, once, so it picks
-        # up the icons and the user agent. After that the key is there and it
-        # is never touched again.
-        if [[ -z "$(pwa_index_get "$index_file" icons)" ]]; then
-            warn "Web app ${name:-$url} predates the icon fix — recreating it"
-            "$FIREFOXPWA_BIN" site uninstall "$site_id" --quiet >/dev/null 2>&1 || true
-            pwa_index_remove "$index_file"
-            index_file=""
-            site_id=""
-        elif [[ -n "$site_id" ]] && pwa_desktop_entry_exists "$site_id"; then
-            info "Web app already installed: $(pwa_index_get "$index_file" name)"
-            return 0
-        else
-            # Recorded, but the launcher entry is gone: the app was removed by
-            # hand. Drop the stale record so it does not linger.
-            warn "Web app entry missing for ${name:-$url} — recreating it"
-            "$FIREFOXPWA_BIN" site uninstall "$site_id" --quiet >/dev/null 2>&1 || true
-            pwa_index_remove "$index_file"
-        fi
-    fi
+# Sets by pwa_install_into_profile.
+PWA_INSTALL_NAME=""
+PWA_INSTALL_MANIFEST=""
+PWA_INSTALL_ICON_COUNT=""
+PWA_INSTALL_SITE_ID=""
+
+# pwa_all_site_ids — every web app id the tool has a launcher entry for, one
+# per line. Used to tell a freshly created app apart from the one it replaced.
+pwa_all_site_ids() {
+    local file
+    for file in "$PWA_APPS_DIR"/*.desktop; do
+        [[ -f "$file" ]] || continue
+        grep -oE 'site launch [A-Za-z0-9_-]+' "$file" 2>/dev/null \
+            | head -n1 | awk '{print $3}'
+    done
+}
+
+# pwa_install_into_profile <url> <name> <profile_id>
+#
+# Fetch the site, choose its manifest (the site's own, or one built for it)
+# and install the app into <profile_id>. The result is left in the
+# PWA_INSTALL_* variables; returns non-zero when the tool refuses the site.
+#
+# Shared by a fresh install and the migration so both take the same route and
+# cannot drift.
+pwa_install_into_profile() {
+    local url="$1" name="$2" profile_id="$3"
+    local manifest_url manifest_body final_name icons icon_count
+    local install_manifest output rc=0
+    local before after new_id
 
     # The page, fetched once.
     if ! pwa_fetch_page "$url"; then
@@ -247,12 +284,16 @@ pwa_create() {
         fi
     fi
 
+    # The ids before the install, so the new one can be told apart from an app
+    # with the same name that is about to be replaced.
+    before="$(pwa_all_site_ids | sort -u)"
+
     # The tool's own output is kept: when it refuses a site, the reason is in
     # there, and "it failed" on its own helps nobody.
     info "Creating web app: $final_name"
     output="$("$FIREFOXPWA_BIN" site install "$install_manifest" \
         --document-url "$url" --name "$final_name" \
-        --user-agent "$PWA_UA" 2>&1)" || rc=$?
+        --user-agent "$PWA_UA" --profile "$profile_id" 2>&1)" || rc=$?
 
     if (( rc != 0 )); then
         error "Could not create web app: $final_name"
@@ -266,18 +307,188 @@ pwa_create() {
         return 1
     fi
 
-    # Record it.
-    site_id="$(pwa_find_site_id "$final_name" || true)"
-    if [[ -z "$site_id" ]]; then
-        warn "Could not determine the id of the web app: $final_name"
+    after="$(pwa_all_site_ids | sort -u)"
+    new_id="$(comm -13 <(printf '%s\n' "$before") <(printf '%s\n' "$after") | head -n1 || true)"
+    if [[ -z "$new_id" ]]; then
+        new_id="$(pwa_find_site_id "$final_name" || true)"
+    fi
+
+    PWA_INSTALL_NAME="$final_name"
+    PWA_INSTALL_MANIFEST="$install_manifest"
+    PWA_INSTALL_ICON_COUNT="$icon_count"
+    PWA_INSTALL_SITE_ID="$new_id"
+    return 0
+}
+
+# ── Migration to the dedicated profile ──
+
+# pwa_migrate_to_profile <index_file>
+#
+# Move a legacy app — one created before the dedicated profile, recorded
+# without a profile_id — into FIREFOXPWA_PROFILE_NAME. Reinstalls it there,
+# then removes the copy from the tool's default profile and updates the index.
+#
+# The old app and its index entry are left intact if any step fails, so a
+# failed migration never leaves the app half-moved or removed.
+pwa_migrate_to_profile() {
+    local index_file="$1"
+    local name url old_site_id template="" profile_id new_id
+
+    name="$(pwa_index_get "$index_file" name)"
+    url="$(pwa_index_get "$index_file" url)"
+    old_site_id="$(pwa_index_get "$index_file" site_id)"
+
+    if [[ -z "$url" ]]; then
+        warn "Cannot migrate ${name:-$index_file}: no URL recorded"
+        return 1
+    fi
+
+    info "Migrating web app to the dedicated profile: ${name:-$url}"
+
+    # The new profile is seeded from the default one so the app keeps its
+    # sign-in. A profile that is in use cannot be copied safely, so the
+    # template is skipped then and the sign-in is lost instead — the app is
+    # still migrated.
+    if [[ -z "$(firefoxpwa_profile_id || true)" ]]; then
+        local default_dir
+        default_dir="$(firefoxpwa_profile_dir "$FIREFOXPWA_DEFAULT_PROFILE_ID")"
+        if [[ ! -d "$default_dir" ]]; then
+            template=""
+        elif pwa_profile_in_use "$default_dir"; then
+            warn "A web app is running — migrating ${name:-$url} without its sign-in"
+            template=""
+        else
+            template="$default_dir"
+        fi
+    fi
+
+    if ! pwa_profile_prepare "$template"; then
+        warn "Could not prepare the dedicated profile — ${name:-$url} stays in the default profile"
+        return 1
+    fi
+    profile_id="$PWA_PROFILE_ID"
+
+    if ! pwa_install_into_profile "$url" "$name" "$profile_id"; then
+        warn "Could not reinstall ${name:-$url} into the dedicated profile — it stays in the default profile"
+        return 1
+    fi
+    new_id="$PWA_INSTALL_SITE_ID"
+
+    if [[ -z "$new_id" ]]; then
+        warn "Reinstalled ${name:-$url} but could not determine its new id"
+        warn "It is in the dedicated profile; the index still points at the old copy."
+        return 1
+    fi
+
+    pwa_index_write "$PWA_INSTALL_NAME" "$url" "$PWA_INSTALL_MANIFEST" \
+        "$new_id" "$PWA_INSTALL_ICON_COUNT" "$profile_id"
+
+    # The new copy is recorded; drop the old one. A failure here leaves a
+    # duplicate launcher, which is worth a warning but does not undo the move.
+    if [[ -n "$old_site_id" && "$old_site_id" != "$new_id" ]]; then
+        if ! "$FIREFOXPWA_BIN" site uninstall "$old_site_id" --quiet >/dev/null 2>&1; then
+            warn "Could not remove the old copy of ${name:-$url} (id ${old_site_id})"
+        fi
+    fi
+
+    pwa_refresh_desktop_database
+    info "Web app migrated: ${PWA_INSTALL_NAME}"
+    return 0
+}
+
+# ── pwa_create ──
+
+# pwa_create <url> [name]
+#
+# Installs a site as a standalone app window in the dedicated profile.
+# Returns 0 when the app was created or was already installed, 1 on failure.
+pwa_create() {
+    local url="${1:-}" name="${2:-}"
+    local index_file site_id recorded_profile
+
+    if [[ -z "$url" ]]; then
+        error "Usage: pwa_create <url> [name]"
+        return 1
+    fi
+
+    if ! command -v "$FIREFOXPWA_BIN" >/dev/null 2>&1; then
+        error "firefoxpwa not found — cannot create web app: ${name:-$url}"
+        return 1
+    fi
+
+    mkdir -p "$PWA_APPS_DIR" "$PWA_INDEX_DIR"
+
+    # Already installed? Checked before anything else, and before any network
+    # request: an app that is already there needs no work, and a re-run of
+    # the installer must not depend on the site still answering.
+    #
+    # `site update` would re-download the manifest and every icon in it, and
+    # fail the whole update if any single one of those requests fails — which
+    # would turn a re-run into a broken app over a transient network error.
+    index_file="$(pwa_index_find "$url" || true)"
+    if [[ -n "$index_file" ]]; then
+        site_id="$(pwa_index_get "$index_file" site_id)"
+        recorded_profile="$(pwa_index_get "$index_file" profile_id)"
+
+        # An entry with no icons key was written before the built manifest
+        # carried icons and the tool was given a browser user agent. Such an
+        # app was created without a real icon — the tool fell back to one
+        # generated from the app name. It is created again, once, so it picks
+        # up the icons and the user agent. After that the key is there and it
+        # is never touched again.
+        if [[ -z "$(pwa_index_get "$index_file" icons)" ]]; then
+            warn "Web app ${name:-$url} predates the icon fix — recreating it"
+            "$FIREFOXPWA_BIN" site uninstall "$site_id" --quiet >/dev/null 2>&1 || true
+            pwa_index_remove "$index_file"
+        elif [[ -n "$site_id" ]] && pwa_desktop_entry_exists "$site_id"; then
+            # Already installed, but in the tool's default profile: this is a
+            # legacy app, created before the dedicated profile existed. Move
+            # it across, then there is nothing left to do.
+            if [[ -z "$recorded_profile" || "$recorded_profile" == "$FIREFOXPWA_DEFAULT_PROFILE_ID" ]]; then
+                pwa_migrate_to_profile "$index_file"
+                return $?
+            fi
+
+            # Already in the dedicated profile. Keep the address-bar pref in
+            # place in case the profile's user.js was wiped by hand; a
+            # failure here is not fatal to an app that already works.
+            firefoxpwa_url_bar_hide "$recorded_profile" || warn "Could not refresh the address-bar preference for ${name:-$url}"
+
+            info "Web app already installed: $(pwa_index_get "$index_file" name)"
+            return 0
+        else
+            # Recorded, but the launcher entry is gone: the app was removed by
+            # hand. Drop the stale record so it does not linger.
+            warn "Web app entry missing for ${name:-$url} — recreating it"
+            "$FIREFOXPWA_BIN" site uninstall "$site_id" --quiet >/dev/null 2>&1 || true
+            pwa_index_remove "$index_file"
+        fi
+    fi
+
+    # A fresh install lands in the dedicated profile. Prepared before the
+    # install so a profile that cannot be created, or a pref that cannot be
+    # written, fails cleanly instead of creating an app that shows the
+    # address bar. No template: a fresh app has no sign-in to carry across.
+    if ! pwa_profile_prepare; then
+        error "Could not prepare the dedicated firefoxpwa profile — not creating ${name:-$url}"
+        return 1
+    fi
+
+    if ! pwa_install_into_profile "$url" "$name" "$PWA_PROFILE_ID"; then
+        return 1
+    fi
+
+    if [[ -z "$PWA_INSTALL_SITE_ID" ]]; then
+        warn "Could not determine the id of the web app: $PWA_INSTALL_NAME"
         warn "It was created, but 'fm webapp remove' will not find it."
     fi
 
-    pwa_index_write "$final_name" "$url" "$install_manifest" "$site_id" "$icon_count"
+    pwa_index_write "$PWA_INSTALL_NAME" "$url" "$PWA_INSTALL_MANIFEST" \
+        "$PWA_INSTALL_SITE_ID" "$PWA_INSTALL_ICON_COUNT" "$PWA_PROFILE_ID"
 
     pwa_refresh_desktop_database
 
-    info "Web app created: $final_name"
+    info "Web app created: $PWA_INSTALL_NAME"
 }
 
 # ── pwa_list ──

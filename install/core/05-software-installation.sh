@@ -84,8 +84,11 @@ BLIP_DESKTOP="$HOME/.local/share/applications/net.blip.Blip.desktop"
 # thing.
 #
 # ONE SHARED PROFILE. The web apps do not get a profile each — they all land
-# in PWAsForFirefox's default profile, so signing in to one signs in to all
-# of them. That is the whole point of the setup.
+# in a single dedicated profile (fm-webapps), so signing in to one signs in to
+# all of them. That is the whole point of the setup. The profile is separate
+# from PWAsForFirefox's default one because the address-bar preference is
+# profile-wide: keeping it in its own profile is what hides the address bar in
+# these apps and only these apps (ADR-009).
 #
 # A site that publishes a web app manifest is installed from it; one that
 # does not is installed from a manifest built for it, with the site's own
@@ -554,27 +557,28 @@ verify_software_installation() {
             fi
         done
 
-        # One shared profile is the whole point: every web app must live in
-        # the same one, so a single sign-in covers all of them.
+        # One shared profile is still the whole point — a single sign-in
+        # covers every app — but it is now the dedicated fm-webapps profile,
+        # not the tool's default one. The address-bar preference is
+        # profile-wide, so the dedicated profile is what scopes "never show
+        # the address bar" to these apps and leaves the regular Firefox and
+        # hand-installed PWAs on the tool's default behaviour (ADR-009).
         #
         # Checked against the tool's own store rather than the text of
         # `profile list`: the store says which profile holds which app, and
         # it is the record the tool itself works from.
         if (( ${FM_FIREFOXPWA_OK:-0} )); then
-            local summary profile_count profile_sites
+            local profile_id profile_sites
 
-            summary="$(firefoxpwa_store_summary)"
-            profile_count="${summary%%$'\t'*}"
-            profile_sites="${summary#*$'\t'}"
-
-            if [[ "$profile_count" == "-1" ]]; then
-                warn "firefoxpwa's store is missing or unreadable — the web apps cannot be confirmed in a shared profile"
+            profile_id="$(firefoxpwa_profile_id || true)"
+            if [[ -z "$profile_id" ]]; then
+                warn "firefoxpwa has no '${FIREFOXPWA_PROFILE_NAME}' profile — the web apps are not in a shared one"
                 failed=1
-            elif [[ "$profile_count" == "0" ]]; then
-                warn "firefoxpwa has no profiles — the web apps are not in a shared one"
+            elif ! firefoxpwa_url_bar_hidden "$profile_id"; then
+                warn "Address-bar preference missing in the '${FIREFOXPWA_PROFILE_NAME}' profile — web apps would show the address bar"
                 failed=1
-            elif [[ "$profile_count" != "1" ]]; then
-                warn "firefoxpwa has ${profile_count} profiles — the web apps should share one"
+            elif ! profile_sites="$(firefoxpwa_store_sites "$profile_id")"; then
+                warn "firefoxpwa's store is missing or unreadable — the web apps cannot be confirmed in the '${FIREFOXPWA_PROFILE_NAME}' profile"
                 failed=1
             else
                 for entry in "${PWA_APPS[@]}"; do
@@ -586,13 +590,22 @@ verify_software_installation() {
 
                     slug="$(printf '%s' "$app_name" | tr '[:upper:]' '[:lower:]' | tr -c 'a-z0-9' '-')"
                     slug="${slug%-}"
-                    site_id="$(sed -n 's/^site_id=//p' "$PWA_INDEX_DIR/${slug}.conf" 2>/dev/null | head -n1)"
+                    index_file="$PWA_INDEX_DIR/${slug}.conf"
 
+                    site_id="$(sed -n 's/^site_id=//p' "$index_file" 2>/dev/null | head -n1)"
                     if [[ -z "$site_id" ]]; then
                         continue
                     fi
+
+                    # The index must name the dedicated profile, not the
+                    # default one — an app left behind by a failed migration
+                    # would otherwise pass on the site-id check alone.
+                    if [[ "$(sed -n 's/^profile_id=//p' "$index_file" 2>/dev/null | head -n1)" != "$profile_id" ]]; then
+                        warn "Web app not recorded in the '${FIREFOXPWA_PROFILE_NAME}' profile: $app_name"
+                        failed=1
+                    fi
                     if ! printf '%s\n' "$profile_sites" | grep -qxF "$site_id"; then
-                        warn "Web app not in the shared profile: $app_name"
+                        warn "Web app not in the '${FIREFOXPWA_PROFILE_NAME}' profile: $app_name"
                         failed=1
                     fi
                 done

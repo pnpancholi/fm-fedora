@@ -15,6 +15,11 @@
 #     url=https://www.notion.so
 #     manifest_url=generated
 #     site_id=01M94ZB8J5WT58TZF869Q271Y0
+#     profile_id=01J...
+#
+# An entry with no profile_id was written before the dedicated-profile change
+# and so belongs to the tool's default profile — that is the marker the
+# migration keys off.
 
 PWA_INDEX_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/fm-fedora/webapps"
 
@@ -45,7 +50,7 @@ pwa_index_get() {
     sed -n "s/^$2=//p" "$1" | head -n1
 }
 
-# pwa_index_write <name> <url> <manifest> <site_id> <icon_count>
+# pwa_index_write <name> <url> <manifest> <site_id> <icon_count> [profile_id]
 #
 # The manifest is recorded as "generated" when it is the one we made rather
 # than one the site published: a hundred characters of percent encoding says
@@ -55,8 +60,12 @@ pwa_index_get() {
 # app that predates the icons is recognised: an entry with no icons key at
 # all was written before this field existed, and the app is created again so
 # it picks up the icons and the user agent.
+#
+# The profile id is the firefoxpwa profile the app was installed into. It is
+# the dedicated one for every app created now; an entry without it is a
+# legacy app in the tool's default profile.
 pwa_index_write() {
-    local name="$1" url="$2" manifest="$3" site_id="$4" icon_count="$5"
+    local name="$1" url="$2" manifest="$3" site_id="$4" icon_count="$5" profile_id="${6:-}"
     local slug file content
 
     case "$manifest" in
@@ -72,6 +81,7 @@ url=${url}
 manifest_url=${manifest}
 site_id=${site_id}
 icons=${icon_count}
+profile_id=${profile_id}
 "
     write_config_ensure "$file" "$content"
 }
