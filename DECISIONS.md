@@ -211,20 +211,21 @@ Options rejected:
 
 **Decision:** Host the web apps on **PWAsForFirefox** (`firefoxpwa`), Mozilla's own mechanism for running a site as a standalone app on Linux. It ships a private, patched Firefox runtime whose windows have no tab strip and no address bar, and it installs **all web apps into one shared profile** — `--profile` is deliberately not passed, so every app lands in the default profile and a single sign-in covers every app.
 
-`firefoxpwa` is packaged in no Fedora repository, so it comes from the upstream GitHub release as a **pinned RPM verified by SHA-256** before dnf sees the file (`lib/firefoxpwa.sh`). The RPM, not just the binary, is required: it also ships the `/usr/share/firefoxpwa/` UserChrome data that is copied into the web app profiles when they are created. Brave is removed: its repository file, its package, and the artefacts the old web-app helper created (the per-app Brave profile directory, the named-process symlinks, and the old desktop entries). Brave's own browser profile is left alone — that is personal browsing data, not ours to delete.
+`firefoxpwa` is packaged in no Fedora repository, so it comes from the upstream GitHub release as a **pinned RPM verified by SHA-256** before dnf sees the file (`lib/firefoxpwa.sh`). The RPM, not just the binary, is required: it also ships the `/usr/share/firefoxpwa/` UserChrome data that is copied into the web app profiles when they are created.
 
-Because `firefoxpwa` installs a web app from the site's *web app manifest*, and sites do not advertise that URL consistently, `bin/create-webapp.sh` finds it: the page's `<link rel="manifest">` first, then the usual well-known paths (`/manifest.json`, `/site.webmanifest`, `/manifest.webmanifest`), accepting the first candidate that really is a JSON manifest. Icons come from the manifest itself, which also drops the Google favicon service the old helper called.
+Because `firefoxpwa` installs a web app from the site's *web app manifest*, and sites do not advertise that URL consistently, `bin/create-webapp.sh` finds it: the page's `<link rel="manifest">` first, then the usual well-known paths (`/manifest.json`, `/site.webmanifest`, `/manifest.webmanifest`), accepting the first candidate that really is a JSON manifest.
+
+A manifest is a nicety, not a requirement: most of the sites in this list publish none (Notion, Discord, Slack and Twist have no manifest at all; only Linear and Pumble do). `firefoxpwa site install` takes the manifest URL as an optional positional argument and builds a static manifest itself when it is omitted, so `bin/create-webapp.sh` passes only `--document-url` for those sites. The cost is the icon: a site with a manifest gets its own, a site without one gets an icon generated from the app name.
 
 **Consequences:**
 - ✅ Real app windows on Firefox — no tab strip, no address bar — the same feel Chromium's `--app=` gave, from the browser the user actually wants
 - ✅ One sign-in for every web app: the shared profile is the tool's default, not something this project has to set up or keep in sync
-- ✅ Brave is gone, along with the third browser and the per-app profile directories it needed
-- ✅ The icon is the site's own, taken from the manifest — no favicon service, no Google request on the way
+- ✅ The icon is the site's own, taken from the manifest — no favicon service, no Google request on the way. Sites with no manifest get an icon generated from the app name
 - ✅ `fm webapp add|list|remove` gives the feature a CLI, so a web app is no longer something only the installer can create
 - ⚠️ A second Firefox. PWAsForFirefox downloads and patches its own runtime into the user's data directory; it is not the system Firefox, and it does not share its profile with it. Updates to it arrive through `fm upgrade`, not `dnf upgrade`
 - ⚠️ The tool is upstream, not Fedora: pinned by version and verified by SHA-256, but it is a single-maintainer project and the pin has to be bumped by hand
-- ⚠️ A site with no web app manifest cannot be installed as a web app at all. The helper reports it clearly and the install continues without that app — there is no plain-window fallback, because that would break the one-shared-profile promise
+- ⚠️ A site with no web app manifest gets a generated icon rather than its own. It still installs and still opens in an app window — PWAsForFirefox builds a static manifest for it — but the launcher will not look like Notion's or Slack's
 - ⚠️ `firefoxpwa` installs are not covered by the `firefoxpwa` rpm's own updates — the runtime Mozilla serves is what the PWAs run on, and it is not the system's Firefox
 - 📦 `bin/create-webapp.sh` is rewritten around manifest discovery; `lib/webapp-manifest.py` does the HTML parsing and `lib/firefoxpwa.sh` holds the pin and the install
-- 📦 `install/core/05-software-installation.sh` gains the firefoxpwa install, the runtime install, and a Brave cleanup block, and its web-app verification now checks the shared profile and the `site launch <id>` desktop entries
+- 📦 `install/core/05-software-installation.sh` gains the firefoxpwa install and the runtime install, and its web-app verification now checks the shared profile and the `site launch <id>` desktop entries
 

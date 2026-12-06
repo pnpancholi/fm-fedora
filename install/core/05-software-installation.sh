@@ -202,8 +202,12 @@ EOF
 # installer and a hand-run of the helper cannot drift. The wrapper adds only
 # install-run concerns: skip (and record) when the web-app host is absent,
 # and record a failed creation instead of aborting the run.
+#
+# The helper runs directly, not through ui_exec: ui_exec sends everything to
+# the install log, which would hide the reason a web app failed — and the
+# reason is the only useful part of a failure here.
 add_webapp() {
-    local name="$1" url="$2"
+    local name="$1" url="$2" output rc=0
 
     if ! command -v "$FIREFOXPWA_BIN" >/dev/null 2>&1; then
         warn "firefoxpwa not installed — cannot create web app: \"$name\""
@@ -211,69 +215,21 @@ add_webapp() {
         return 0
     fi
 
-    if ! ui_exec bash "$FM_FEDORA_PATH/bin/create-webapp.sh" \
-        --name "$name" --url "$url"; then
+    output="$(bash "$FM_FEDORA_PATH/bin/create-webapp.sh" --name "$name" --url "$url" 2>&1)" || rc=$?
+
+    if (( rc != 0 )); then
         warn "Web app creation failed: $name"
+        if [[ -n "$output" ]]; then
+            printf '%s\n' "$output" | while IFS= read -r line; do
+                warn "  $line"
+            done
+        fi
         fm_record_failure "$name"
-    fi
-}
-
-# ── Brave cleanup ──
-#
-# Brave used to be the web-app host, before the web apps moved to Firefox
-# (ADR-009). Its repo and package go, and so do the artefacts the old
-# create-webapp.sh created: a per-app Brave profile directory, a named
-# process symlink per app, and the desktop entries that pointed at them.
-#
-# Brave's own browser profile (~/.config/Brave-Browser) is left alone — that
-# is the user's personal browsing data, not ours to delete.
-cleanup_brave() {
-    local repo_file="/etc/yum.repos.d/brave-browser.repo"
-    local brave_profile_dir="$HOME/.config/brave-pwa"
-    local apps_dir="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
-    local bin_dir="$HOME/.local/bin"
-    local link file icon
-
-    if [[ -f "$repo_file" ]]; then
-        ui_exec sudo rm -f "$repo_file"
-        info "Removed Brave repository file"
+        return 0
     fi
 
-    if rpm -q brave-browser >/dev/null 2>&1; then
-        if ui_exec sudo dnf remove -y brave-browser; then
-            info "Removed brave-browser"
-        else
-            warn "Could not remove brave-browser"
-            fm_record_failure "Brave removal"
-        fi
-    fi
-
-    if [[ -d "$brave_profile_dir" ]]; then
-        rm -rf "$brave_profile_dir"
-        info "Removed the old Brave web-app profiles"
-    fi
-
-    # The named-process symlinks the old script created for each web app.
-    for link in "$bin_dir"/pwa-*; do
-        [[ -L "$link" ]] || continue
-        if [[ "$(readlink "$link")" == *brave* ]]; then
-            rm -f "$link"
-            info "Removed old web-app launcher: $(basename "$link")"
-        fi
-    done
-
-    # The desktop entries the old script wrote, plus the icons they pointed
-    # at. Matched on the Chromium --app= flag so nothing of ours is missed
-    # and nothing of anyone else's is touched.
-    for file in "$apps_dir"/fm-*.desktop; do
-        [[ -f "$file" ]] || continue
-        if grep -q -- '--app=' "$file" 2>/dev/null; then
-            icon="$(sed -n 's/^Icon=//p' "$file" | head -n1)"
-            rm -f "$file"
-            [[ -n "$icon" && -f "$icon" ]] && rm -f "$icon"
-            info "Removed old web-app entry: $(basename "$file")"
-        fi
-    done
+    [[ -n "$output" ]] && printf '%s\n' "$output"
+    return 0
 }
 
 # ── Answers ──
@@ -338,13 +294,6 @@ ui_step
 add_vendor_repo "Opera" "$OPERA_REPO_FILE" "$OPERA_REPO_ID" \
     "$OPERA_BASEURL" "$OPERA_GPGKEY" "$OPERA_KEY_FP" \
     "$OPERA_PKG" "$OPERA_BIN"
-
-# ── a2. Brave cleanup ──
-# Brave was the web-app host before the web apps moved to Firefox (ADR-009).
-# Its repo, its package and the artefacts the old web-app helper created all
-# go now.
-ui_step
-cleanup_brave
 
 # ── a. Default browser ──
 # Straight after the Opera install, while we know it just landed. Opera is
@@ -607,21 +556,6 @@ verify_software_installation() {
                 failed=1
             fi
         fi
-    fi
-
-    # Brave must be gone: it was the web-app host before the move to Firefox
-    # (ADR-009), and the artefacts it left behind must not survive either.
-    if [[ -f /etc/yum.repos.d/brave-browser.repo ]]; then
-        warn "Brave repository file still present"
-        failed=1
-    fi
-    if rpm -q brave-browser >/dev/null 2>&1; then
-        warn "brave-browser is still installed"
-        failed=1
-    fi
-    if [[ -d "$HOME/.config/brave-pwa" ]]; then
-        warn "Old Brave web-app profiles still present: $HOME/.config/brave-pwa"
-        failed=1
     fi
 
     # Obsidian — only checked when the Notes category above actually reached

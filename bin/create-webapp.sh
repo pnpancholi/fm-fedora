@@ -24,8 +24,14 @@
 #      /manifest.webmanifest on the site's origin;
 #   3. accept the first candidate that really is a JSON manifest.
 #
-# Icons come from the manifest itself, so no favicon service is involved and
-# the launcher shows the site's own icon.
+# Many sites publish no manifest at all (Notion, Discord, Slack and Twist do
+# not). For those, PWAsForFirefox can build a static manifest itself: passing
+# only --document-url and no manifest URL makes it generate one. So the
+# manifest is a nicety, not a requirement — the app is created either way.
+#
+# Icons come from the manifest when there is one. Without a manifest there are
+# no icons to fetch, and PWAsForFirefox falls back to an icon generated from
+# the app name.
 #
 # `--name` overrides the app name; without it the manifest's short_name (or
 # name) is used, falling back to the host name.
@@ -198,6 +204,10 @@ fi
 mkdir -p "$APPS_DIR" "$INDEX_DIR"
 
 # ── 2. Find the manifest ──
+#
+# A manifest is optional. When there is one, it is passed to the tool so the
+# app gets the site's own name, icon and start URL. When there is none, the
+# tool is given only the document URL and builds a static manifest itself.
 MANIFEST_URL=""
 MANIFEST_BODY=""
 
@@ -210,37 +220,34 @@ if [[ -n "$MANIFEST_OVERRIDE" ]]; then
     MANIFEST_URL="$MANIFEST_OVERRIDE"
 else
     # 2a. The page's own <link rel="manifest">.
-    if ! fetch_page "$URL" || [[ -z "${FETCH_BODY:-}" ]]; then
-        error "Could not fetch $URL"
-        exit 1
-    fi
-
-    CANDIDATES=()
-    LINKED="$(printf '%s' "$FETCH_BODY" \
-        | python3 "$FM_FEDORA_PATH/lib/webapp-manifest.py" --base-url "$FETCH_URL" 2>/dev/null || true)"
-    if [[ -n "$LINKED" ]]; then
-        CANDIDATES+=("$LINKED")
-    fi
-
-    # 2b. Well-known paths on the site's origin.
-    ORIGIN="$(url_origin "$FETCH_URL")"
-    for path in /manifest.json /site.webmanifest /manifest.webmanifest; do
-        CANDIDATES+=("${ORIGIN}${path}")
-    done
-
-    for candidate in "${CANDIDATES[@]}"; do
-        body="$(curl -fsSL --max-time 20 -A "$UA" "$candidate" 2>/dev/null || true)"
-        if [[ -n "$body" ]] && printf '%s' "$body" | is_json_manifest; then
-            MANIFEST_URL="$candidate"
-            MANIFEST_BODY="$body"
-            break
+    if fetch_page "$URL"; then
+        CANDIDATES=()
+        LINKED="$(printf '%s' "$FETCH_BODY" \
+            | python3 "$FM_FEDORA_PATH/lib/webapp-manifest.py" --base-url "$FETCH_URL" 2>/dev/null || true)"
+        if [[ -n "$LINKED" ]]; then
+            CANDIDATES+=("$LINKED")
         fi
-    done
+
+        # 2b. Well-known paths on the site's origin.
+        ORIGIN="$(url_origin "$FETCH_URL")"
+        for path in /manifest.json /site.webmanifest /manifest.webmanifest; do
+            CANDIDATES+=("${ORIGIN}${path}")
+        done
+
+        for candidate in "${CANDIDATES[@]}"; do
+            body="$(curl -fsSL --max-time 20 -A "$UA" "$candidate" 2>/dev/null || true)"
+            if [[ -n "$body" ]] && printf '%s' "$body" | is_json_manifest; then
+                MANIFEST_URL="$candidate"
+                MANIFEST_BODY="$body"
+                break
+            fi
+        done
+    fi
 
     if [[ -z "$MANIFEST_URL" ]]; then
-        error "No web app manifest found for $URL"
-        error "This site cannot be installed as a web app."
-        exit 1
+        # No manifest — not a failure. The site still becomes a web app; it
+        # just gets a generated icon instead of the site's own.
+        warn "No web app manifest for $URL — installing without one"
     fi
 fi
 
@@ -271,6 +278,15 @@ fi
 FFPWA_OUTPUT=""
 FFPWA_RC=0
 
+# With a manifest: the tool fetches it and gets the site's own icon, name
+# and start URL. Without one: the tool is given only the document URL and
+# builds a static manifest itself, which is how sites that publish no
+# manifest (Notion, Discord, Slack, Twist) are installed.
+FFPWA_MANIFEST_ARG=()
+if [[ -n "$MANIFEST_URL" ]]; then
+    FFPWA_MANIFEST_ARG=("$MANIFEST_URL")
+fi
+
 if [[ -n "$SITE_ID" ]]; then
     # Already created: refresh the manifest and the icons instead of
     # creating a second entry for the same site.
@@ -281,19 +297,22 @@ if [[ -n "$SITE_ID" ]]; then
         # fresh install before giving up on it.
         info "Re-creating web app: $NAME"
         FFPWA_RC=0
-        FFPWA_OUTPUT="$("$FIREFOXPWA_BIN" site install "$MANIFEST_URL" \
+        FFPWA_OUTPUT="$("$FIREFOXPWA_BIN" site install "${FFPWA_MANIFEST_ARG[@]}" \
             --document-url "$URL" --name "$NAME" 2>&1)" || FFPWA_RC=$?
         SITE_ID=""
     fi
 else
     info "Creating web app: $NAME"
-    FFPWA_OUTPUT="$("$FIREFOXPWA_BIN" site install "$MANIFEST_URL" \
+    FFPWA_OUTPUT="$("$FIREFOXPWA_BIN" site install "${FFPWA_MANIFEST_ARG[@]}" \
         --document-url "$URL" --name "$NAME" 2>&1)" || FFPWA_RC=$?
 fi
 
 if (( FFPWA_RC != 0 )); then
     error "Could not create web app: $NAME"
-    error "Manifest: $MANIFEST_URL"
+    error "URL: $URL"
+    if [[ -n "$MANIFEST_URL" ]]; then
+        error "Manifest: $MANIFEST_URL"
+    fi
     if [[ -n "$FFPWA_OUTPUT" ]]; then
         error "$FFPWA_OUTPUT"
     fi
