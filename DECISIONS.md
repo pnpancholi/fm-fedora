@@ -215,7 +215,9 @@ Options rejected:
 
 Because `firefoxpwa` installs a web app from the site's *web app manifest*, and sites do not advertise that URL consistently, `bin/create-webapp.sh` finds it: the page's `<link rel="manifest">` first, then the usual well-known paths (`/manifest.json`, `/site.webmanifest`, `/manifest.webmanifest`), accepting the first candidate that really is a JSON manifest.
 
-A manifest is a nicety, not a requirement: most of the sites in this list publish none (Notion, Discord, Slack and Twist have no manifest at all; only Linear and Pumble do). `firefoxpwa site install` takes the manifest URL as an optional positional argument and builds a static manifest itself when it is omitted, so `bin/create-webapp.sh` passes only `--document-url` for those sites. The cost is the icon: a site with a manifest gets its own, a site without one gets an icon generated from the app name.
+A manifest is a nicety, not a requirement: most of the sites in this list publish none (Notion, Discord, Slack and Twist have no manifest at all; only Linear and Pumble do). `firefoxpwa site install` takes the manifest URL as a **required** positional argument, and in 2.20.1 it cannot be left out — so for a site with no manifest, `bin/create-webapp.sh` builds a minimal one itself and passes it as a `data:application/manifest+json,…` URL, which the tool decodes instead of downloading. The manifest carries the site's URL as `start_url`, so the app opens the site itself.
+
+The cost is the icon: a site with a manifest gets its own, a site without one gets an icon generated from the app name.
 
 **Consequences:**
 - ✅ Real app windows on Firefox — no tab strip, no address bar — the same feel Chromium's `--app=` gave, from the browser the user actually wants

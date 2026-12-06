@@ -151,6 +151,35 @@ print(" ".join(str(name).split()))
 ' 2>/dev/null
 }
 
+# build_data_manifest <url> — a manifest for a site that publishes none.
+#
+# PWAsForFirefox installs every web app from a manifest, and the manifest
+# URL is a required argument. Sites that have no web app manifest of their
+# own — Notion, Discord, Slack and Twist — are installed with a minimal
+# manifest carried in a data: URL, which the tool decodes instead of
+# downloading.
+#
+# The manifest carries the site's URL as start_url, so the app opens the
+# site itself. scope is left out: the tool derives it from the start URL.
+#
+# The JSON is percent-encoded rather than base64: the data-url crate decodes
+# both, and this keeps the URL readable in the install log.
+build_data_manifest() {
+    local url="$1" json encoded
+
+    json="$(python3 -c '
+import json, sys
+print(json.dumps({"start_url": sys.argv[1]}))
+' "$url")" || return 1
+
+    encoded="$(python3 -c '
+import sys, urllib.parse
+print(urllib.parse.quote(sys.argv[1], safe=""))
+' "$json")" || return 1
+
+    printf 'data:application/manifest+json,%s' "$encoded"
+}
+
 # find_site_id <name> — the id of the installed web app called <name>.
 #
 # PWAsForFirefox writes its own desktop entry, whose Exec line launches the
@@ -217,11 +246,19 @@ desktop_entry_exists() {
 # Ours, so listing and removing never have to guess at PWAsForFirefox's
 # internal file names, and so a re-run can tell "already installed" from
 # "removed behind our back".
+#
+# The manifest URL is recorded as "generated" when it is the data: URL we
+# made, not as the URL itself: it is a hundred characters of percent
+# encoding that says nothing useful in a listing.
 write_index() {
     local index_file="$INDEX_DIR/${SLUG}.conf"
+    local manifest_record="$MANIFEST_URL"
+    case "$manifest_record" in
+        data:*) manifest_record="generated";;
+    esac
     local content="name=$NAME
 url=$URL
-manifest_url=$MANIFEST_URL
+manifest_url=$manifest_record
 site_id=$SITE_ID
 "
     write_config_ensure "$index_file" "$content"
@@ -322,9 +359,21 @@ else
     fi
 
     if [[ -z "$MANIFEST_URL" ]]; then
-        # No manifest — not a failure. The site still becomes a web app; it
-        # just gets a generated icon instead of the site's own.
-        warn "No web app manifest for $URL — installing without one"
+        # No manifest from the site. PWAsForFirefox can still install the
+        # site, but it needs a manifest URL to work from, and the only one
+        # we can offer is one we make ourselves: a data: URL carrying a
+        # minimal manifest. This is the same manifest upstream builds
+        # internally for non-PWA sites.
+        #
+        # The document URL is what a data-URL manifest is resolved against,
+        # so start_url must be absolute — a relative one would be joined
+        # onto the document URL and could land outside the site's origin.
+        warn "No web app manifest for $URL — installing with a generated one"
+        MANIFEST_URL="$(build_data_manifest "$URL")"
+        if [[ -z "$MANIFEST_URL" ]]; then
+            error "Could not build a manifest for $URL"
+            exit 1
+        fi
     fi
 fi
 
@@ -348,14 +397,9 @@ fi
 FFPWA_OUTPUT=""
 FFPWA_RC=0
 
-# With a manifest: the tool fetches it and gets the site's own icon, name
-# and start URL. Without one: the tool is given only the document URL and
-# builds a static manifest itself, which is how sites that publish no
-# manifest (Notion, Discord, Slack, Twist) are installed.
-FFPWA_MANIFEST_ARG=()
-if [[ -n "$MANIFEST_URL" ]]; then
-    FFPWA_MANIFEST_ARG=("$MANIFEST_URL")
-fi
+# The manifest URL is a required argument for `site install`, even for sites
+# that publish no manifest — in that case it is the data: URL we built above.
+FFPWA_MANIFEST_ARG=("$MANIFEST_URL")
 
 info "Creating web app: $NAME"
 FFPWA_OUTPUT="$("$FIREFOXPWA_BIN" site install "${FFPWA_MANIFEST_ARG[@]}" \
