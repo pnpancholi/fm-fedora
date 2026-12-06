@@ -15,8 +15,9 @@ set -euo pipefail
 source "$FM_FEDORA_PATH/lib/helpers.sh"
 
 # firefoxpwa: pinned install of the PWAsForFirefox tool that hosts the web
-# apps, plus the private Firefox runtime its windows run on.
-source "$FM_FEDORA_PATH/lib/firefoxpwa.sh"
+# apps, plus the private Firefox runtime its windows run on. The web-app
+# logic itself — manifest, icons, index — lives in lib/pwa/ with it.
+source "$FM_FEDORA_PATH/lib/pwa/webapp.sh"
 
 STEP_LABEL="Installing user software"
 
@@ -71,9 +72,9 @@ BLIP_APP_DIR="$HOME/.local/opt/blip"
 BLIP_BIN_LINK="$HOME/.local/bin/blip"
 BLIP_DESKTOP="$HOME/.local/share/applications/net.blip.Blip.desktop"
 
-# Web apps. Creation lives in bin/create-webapp.sh — the single
-# implementation used by both this module and by hand, so the two can never
-# drift.
+# Web apps. The implementation lives in lib/pwa/ — the manifest, the icons,
+# the index and the pinned tool, all in one place. This module only decides
+# which apps to create and calls pwa_create.
 #
 # The host is Firefox, through PWAsForFirefox (firefoxpwa): it runs each site
 # in its own window with no tab strip and no address bar, the same native
@@ -86,13 +87,12 @@ BLIP_DESKTOP="$HOME/.local/share/applications/net.blip.Blip.desktop"
 # in PWAsForFirefox's default profile, so signing in to one signs in to all
 # of them. That is the whole point of the setup.
 #
-# The site must publish a web app manifest; create-webapp.sh finds it (the
-# page's <link rel="manifest">, then the usual well-known paths) and creates
-# the app from it.
+# A site that publishes a web app manifest is installed from it; one that
+# does not is installed from a manifest built for it, with the site's own
+# icon found on the page. Both end up as their own window.
 #
 # The apps created here are the ones selected by the installer's management
 # and communication survey questions in lib/installer-ui.sh.
-WEBAPP_INDEX_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/fm-fedora/webapps"
 
 # name|url — created only for the entries selected by the installer's
 # management and communication questions (FM_ANSWER_MGMT_APPS /
@@ -197,17 +197,16 @@ EOF
 #
 # add_webapp <name> <url>
 #
-# Thin wrapper over bin/create-webapp.sh — the single implementation that
-# finds the site's web app manifest and writes the launcher entry, so the
-# installer and a hand-run of the helper cannot drift. The wrapper adds only
+# Thin wrapper over pwa_create — the single implementation in lib/pwa/ that
+# finds the site's web app manifest and installs the app, so the installer
+# and a hand-run of the helper cannot drift. The wrapper adds only
 # install-run concerns: skip (and record) when the web-app host is absent,
 # and record a failed creation instead of aborting the run.
 #
-# The helper runs directly, not through ui_exec: ui_exec sends everything to
-# the install log, which would hide the reason a web app failed — and the
-# reason is the only useful part of a failure here.
+# pwa_create prints the reason itself, including the tool's own output, so
+# the wrapper does not repeat it.
 add_webapp() {
-    local name="$1" url="$2" output rc=0
+    local name="$1" url="$2"
 
     if ! command -v "$FIREFOXPWA_BIN" >/dev/null 2>&1; then
         warn "firefoxpwa not installed — cannot create web app: \"$name\""
@@ -215,21 +214,10 @@ add_webapp() {
         return 0
     fi
 
-    output="$(bash "$FM_FEDORA_PATH/bin/create-webapp.sh" --name "$name" --url "$url" 2>&1)" || rc=$?
-
-    if (( rc != 0 )); then
+    if ! pwa_create "$url" "$name"; then
         warn "Web app creation failed: $name"
-        if [[ -n "$output" ]]; then
-            printf '%s\n' "$output" | while IFS= read -r line; do
-                warn "  $line"
-            done
-        fi
         fm_record_failure "$name"
-        return 0
     fi
-
-    [[ -n "$output" ]] && printf '%s\n' "$output"
-    return 0
 }
 
 # ── Answers ──
@@ -508,7 +496,7 @@ verify_software_installation() {
 
             slug="$(printf '%s' "$app_name" | tr '[:upper:]' '[:lower:]' | tr -c 'a-z0-9' '-')"
             slug="${slug%-}"
-            index_file="$WEBAPP_INDEX_DIR/${slug}.conf"
+            index_file="$PWA_INDEX_DIR/${slug}.conf"
 
             if [[ ! -f "$index_file" ]]; then
                 warn "Web app not recorded: $index_file"

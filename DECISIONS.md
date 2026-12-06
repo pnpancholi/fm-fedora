@@ -211,25 +211,25 @@ Options rejected:
 
 **Decision:** Host the web apps on **PWAsForFirefox** (`firefoxpwa`), Mozilla's own mechanism for running a site as a standalone app on Linux. It ships a private, patched Firefox runtime whose windows have no tab strip and no address bar, and it installs **all web apps into one shared profile** — `--profile` is deliberately not passed, so every app lands in the default profile and a single sign-in covers every app.
 
-`firefoxpwa` is packaged in no Fedora repository, so it comes from the upstream GitHub release as a **pinned RPM verified by SHA-256** before dnf sees the file (`lib/firefoxpwa.sh`). The RPM, not just the binary, is required: it also ships the `/usr/share/firefoxpwa/` UserChrome data that is copied into the web app profiles when they are created.
+`firefoxpwa` is packaged in no Fedora repository, so it comes from the upstream GitHub release as a **pinned RPM verified by SHA-256** before dnf sees the file (`lib/pwa/firefoxpwa.sh`). The RPM, not just the binary, is required: it also ships the `/usr/share/firefoxpwa/` UserChrome data that is copied into the web app profiles when they are created.
 
-Because `firefoxpwa` installs a web app from the site's *web app manifest*, and sites do not advertise that URL consistently, `bin/create-webapp.sh` finds it: the page's `<link rel="manifest">` first, then the usual well-known paths (`/manifest.json`, `/site.webmanifest`, `/manifest.webmanifest`), accepting the first candidate that really is a JSON manifest.
+Because `firefoxpwa` installs a web app from the site's *web app manifest*, and sites do not advertise that URL consistently, `lib/pwa/manifest.sh` finds it: the page's `<link rel="manifest">` first, then the usual well-known paths (`/manifest.json`, `/site.webmanifest`, `/manifest.webmanifest`), accepting the first candidate that really is a JSON manifest.
 
-A manifest is a nicety, not a requirement: most of the sites in this list publish none (Notion, Discord, Slack and Twist have no manifest at all; only Linear and Pumble do). `firefoxpwa site install` takes the manifest URL as a **required** positional argument, and in 2.20.1 it cannot be left out — so for a site with no manifest, `bin/create-webapp.sh` builds a minimal one itself and passes it as a `data:application/manifest+json,…` URL, which the tool decodes instead of downloading. The manifest carries the site's URL as `start_url`, so the app opens the site itself.
+A manifest is a nicety, not a requirement: most of the sites in this list publish none (Notion, Discord, Slack and Twist have no manifest at all; only Linear and Pumble do). `firefoxpwa site install` takes the manifest URL as a **required** positional argument, and in 2.20.1 it cannot be left out — so for a site with no manifest, `lib/pwa/manifest.sh` builds a minimal one itself and passes it as a `data:application/manifest+json,…` URL, which the tool decodes instead of downloading. That is the form the tool uses for non-PWA sites, and the form Firefox's own "Install site as app" uses for them.
 
-The cost is the icon: a site with a manifest gets its own, a site without one gets an icon generated from the app name.
+The built manifest carries the site's URL as `start_url` — absolute, because a data-URL manifest is resolved against the document URL — and the site's own icon, found on the page (`apple-touch-icon` first) and checked before it goes in. So a site without a manifest still gets its real logo rather than a generated one.
 
 **Consequences:**
 - ✅ Real app windows on Firefox — no tab strip, no address bar — the same feel Chromium's `--app=` gave, from the browser the user actually wants
 - ✅ A re-run of the installer is safe: a web app that is already installed is left alone. `site update` would re-download the manifest and every icon in it and fail the whole update if any one request failed, which turns a transient network error into a broken app
 - ✅ No duplicates: the app is keyed by URL in our own index, and an app whose launcher entry was removed by hand is cleaned up and created again rather than installed twice
 - ✅ One sign-in for every web app: the shared profile is the tool's default, not something this project has to set up or keep in sync
-- ✅ The icon is the site's own, taken from the manifest — no favicon service, no Google request on the way. Sites with no manifest get an icon generated from the app name
+- ✅ The icon is the site's own, taken from the manifest, or found on the page (`apple-touch-icon` first) when there is no manifest — no favicon service, no Google request on the way
 - ✅ `fm webapp add|list|remove` gives the feature a CLI, so a web app is no longer something only the installer can create
 - ⚠️ A second Firefox. PWAsForFirefox downloads and patches its own runtime into the user's data directory; it is not the system Firefox, and it does not share its profile with it. Updates to it arrive through `fm upgrade`, not `dnf upgrade`
 - ⚠️ The tool is upstream, not Fedora: pinned by version and verified by SHA-256, but it is a single-maintainer project and the pin has to be bumped by hand
-- ⚠️ A site with no web app manifest gets a generated icon rather than its own. It still installs and still opens in an app window — PWAsForFirefox builds a static manifest for it — but the launcher will not look like Notion's or Slack's
+- ⚠️ A site with no web app manifest and no icon link of its own gets an icon generated from the app name. It still installs and still opens in an app window — it is installed from a manifest built for it — but the launcher will not look like Notion's or Slack's
 - ⚠️ `firefoxpwa` installs are not covered by the `firefoxpwa` rpm's own updates — the runtime Mozilla serves is what the PWAs run on, and it is not the system's Firefox
-- 📦 `bin/create-webapp.sh` is rewritten around manifest discovery; `lib/webapp-manifest.py` does the HTML parsing and `lib/firefoxpwa.sh` holds the pin and the install
+- 📦 `lib/pwa/` holds the web-app code in one place: `webapp.sh` is the entry point, `manifest.sh` the discovery and the built manifest, `links.py` the HTML parsing, `icons.sh` the icon, `index.sh` the record of what is installed, `firefoxpwa.sh` the pin and the install
 - 📦 `install/core/05-software-installation.sh` gains the firefoxpwa install and the runtime install, and its web-app verification now checks the shared profile and the `site launch <id>` desktop entries
 
