@@ -44,6 +44,7 @@ FM_MODULES=(
     "$FM_FEDORA_PATH/install/core/03-noctalia-env.sh"
     "$FM_FEDORA_PATH/install/core/04-desktop-env.sh"
     "$FM_FEDORA_PATH/install/core/05-software-installation.sh"
+    "$FM_FEDORA_PATH/install/core/06-dev-tools.sh"
 )
 
 ui_init "$(ui_count_steps "${FM_MODULES[@]}" "$FM_FEDORA_PATH/install.sh")"
@@ -66,9 +67,28 @@ for f in "$FM_FEDORA_PATH"/bin/*; do
 done
 
 ui_step
+# mise is installed by module 06, and only when the dev question was answered
+# yes. The activation line is written only in that case: an unguarded
+# `mise activate` in the rc runs on every shell start, so on a machine without
+# mise it would print "command not found" before the first prompt.
+FM_DEV_RC=0
+case "${FM_ANSWER_DEV:-yes}" in
+    yes|y|true|1) FM_DEV_RC=1 ;;
+esac
 for rc in "$HOME/.bashrc" "$HOME/.zshrc"; do
-    if [[ -f "$rc" ]] && ! grep -q '~/.local/bin' "$rc"; then
+    [[ -f "$rc" ]] || continue
+    if ! grep -q '~/.local/bin' "$rc"; then
         echo 'export PATH="$HOME/.local/bin:$PATH"' >> "$rc"
+    fi
+    if (( FM_DEV_RC )); then
+        case "$rc" in
+            */.bashrc) mise_shell="bash" ;;
+            */.zshrc)  mise_shell="zsh" ;;
+            *)         mise_shell="" ;;
+        esac
+        if [[ -n "$mise_shell" ]] && ! grep -q 'mise activate' "$rc"; then
+            printf 'eval "$(mise activate %s)"\n' "$mise_shell" >> "$rc"
+        fi
     fi
 done
 

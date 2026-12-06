@@ -233,3 +233,41 @@ The built manifest carries the site's URL as `start_url` — absolute, because a
 - 📦 `lib/pwa/` holds the web-app code in one place: `webapp.sh` is the entry point, `manifest.sh` the discovery and the built manifest, `links.py` the HTML parsing, `icons.sh` the icon, `index.sh` the record of what is installed, `firefoxpwa.sh` the pin and the install
 - 📦 `install/core/05-software-installation.sh` gains the firefoxpwa install and the runtime install, and its web-app verification now checks the shared profile and the `site launch <id>` desktop entries
 
+---
+
+## ADR-010: Developer toolchain — Fedora repositories, with Docker CE from Docker's own repo
+
+**Date:** 2026-12-06
+
+**Status:** Accepted.
+
+**Context:** The installer's survey has asked "Do you intend to use this machine for crafting software?" since the first run, and the answer was saved to `~/.config/fm-fedora/install.conf` as `FM_ANSWER_DEV` — but nothing read it except a log line in module 05 that said "not yet applied". A workstation that claims to be for developers installed no compiler, no git, and no container runtime.
+
+The question was never *what* to install, only *whether*. The answer is binary, so the toolchain has to be one curated list rather than a per-language picker.
+
+Three routes for the toolchain were considered:
+
+- **A version manager (mise, asdf) plus on-demand downloads** — one tool that installs every language at whatever version the project asks for. It is the ergonomic answer, and it is the reason most developer setups reach for Nix. Against it: it is a new package channel that bypasses dnf entirely, it fetches from the network at every project switch, and it puts a tool outside the system's update path.
+- **Fedora's own packages only** — every tool arrives through `dnf`, updates come with `dnf upgrade`, and the RPM set is signed and verifiable by the same machinery as the rest of the system.
+- **A vendor repository** — the same shape module 05 already accepts for Google Chrome and Opera.
+
+Docker is the one tool with no Fedora package: `moby-engine` was retired, and Podman — Fedora's own engine — is a different daemon with a different CLI. The user asked for Docker, so Podman was not the answer.
+
+**Decision:** Install the toolchain from **Fedora's own repositories**, with one exception: **Docker CE comes from Docker's official Fedora repository** (`download.docker.com/linux/fedora`), enabled with `gpgcheck=1` and an explicit `gpgkey=` — the same trust shape as the Chrome and Opera repositories in module 05, and the same clean-source rules: a repo file with `gpgcheck=0` is refused rather than patched, `repo_gpgcheck` is off because Docker does not sign repodata, and the repo file is written only when absent so local edits survive a re-run.
+
+The order is deliberate: **git first, Docker second, everything else after.** Each group is its own dnf transaction, so a failure in a later group cannot take an earlier one down with it, and the two things a developer reaches for first are in place before the long tail downloads.
+
+The module never aborts the install. A package that is missing from the repository is recorded, reported at the end of the module, and the run continues: the list is broad and it moves with Fedora, so one renamed package must not fail an otherwise good workstation install.
+
+**Consequences:**
+- ✅ Git, Docker and a polyglot toolchain in one place, gated on an answer the installer was already collecting
+- ✅ One package channel for everything but Docker — updates arrive through plain `dnf upgrade`, and the RPMs are signed and verifiable by rpm
+- ✅ Docker CE is the real Docker, from the vendor's own repository, with the signing key fingerprint pinned and checked in the keyring after install
+- ✅ Fail-soft by construction: a group transaction that fails is retried package by package, so one unavailable package costs only that package
+- ✅ No shell rc changes are needed — every binary comes from a system package and lands in `/usr/bin`
+- ⚠️ Membership in the `docker` group is root-equivalent on the host: anyone in it can mount the host filesystem through a container. The module adds the user deliberately and says so, rather than leaving a `sudo docker` habit in place
+- ⚠️ Docker builds Fedora packages per release, and a new Fedora release can lag behind. If Docker does not publish for the target release, the Docker group degrades to a warning by design — the fallback is pinning the newest published release directory, or switching the group to Podman
+- ⚠️ `java-21-openjdk-headless` is by far the largest item in the list, and it is a single line in the group array if the machine should stay lean
+- ⚠️ The toolchain is polyglot, not per-language selectable. The groups are one editable array at the top of the module, so narrowing them is a one-place edit — but the installer's binary question does not grow into a picker
+- 📦 `install/core/06-dev-tools.sh` is the module; `install/core/05-software-installation.sh` keeps a pointer to it and drops its stub
+

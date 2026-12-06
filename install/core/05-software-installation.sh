@@ -226,7 +226,6 @@ add_webapp() {
 # default) by the time we get here.
 FM_DOCK="${FM_ANSWER_DOCK:-no}"
 FM_PASSWORD_MANAGER="${FM_ANSWER_PASSWORD_MANAGER:-Zoho Vault}"
-FM_DEV="${FM_ANSWER_DEV:-no}"
 # Set by ui_choose_multi; "Skip" when nothing was picked or the question was
 # never asked (e.g. sourcing this module on its own). Comma-joined when
 # several apps were selected, e.g. "Notion, Linear".
@@ -246,13 +245,8 @@ ui_step
 info "Password manager preference: $FM_PASSWORD_MANAGER (not yet applied)"
 
 # ── 3. Dev toolchain ──
-# TODO: package list TBD. Warn-and-continue on failure.
-ui_step
-if [[ "$FM_DEV" == "yes" ]]; then
-    info "Dev toolchain requested (not yet applied)"
-else
-    info "Dev toolchain skipped (answer: no)"
-fi
+# Moved to install/core/06-dev-tools.sh. The developer toolchain is a module
+# of its own now, gated on the same FM_ANSWER_DEV answer.
 
 # ==============================================================================
 # General Software
