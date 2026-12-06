@@ -22,6 +22,10 @@ case "${1:-}" in
         shift
         fm_uninstall "$@"
         ;;
+    webapp)
+        shift
+        fm_webapp "$@"
+        ;;
     ""|help|--help|-h)
         fm_usage
         ;;

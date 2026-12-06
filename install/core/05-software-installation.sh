@@ -7,12 +7,16 @@ set -euo pipefail
 # Answers are saved to ~/.config/fm-fedora/install.conf and sourced before
 # every module, so they are always set by the time we get here.
 #
-# PKG: brave-browser (Brave RPM repo), google-chrome-stable (Google RPM
-#      repo), opera-stable (Opera RPM repo),
+# PKG: google-chrome-stable (Google RPM repo), opera-stable (Opera RPM repo),
+#      firefoxpwa (upstream GitHub release RPM, pinned + SHA-256 verified),
 #      obsidian (COPR: kmf/Obsidian), blip (official tarball installer — no RPM)
 # REPO: Fedora default + vendor repos written by this module (left enabled),
 #       plus the kmf/Obsidian COPR (left enabled — see ADR-007)
 source "$FM_FEDORA_PATH/lib/helpers.sh"
+
+# firefoxpwa: pinned install of the PWAsForFirefox tool that hosts the web
+# apps, plus the private Firefox runtime its windows run on.
+source "$FM_FEDORA_PATH/lib/firefoxpwa.sh"
 
 STEP_LABEL="Installing user software"
 
@@ -40,22 +44,6 @@ OPERA_GPGKEY="https://rpm.opera.com/rpmrepo.key"
 OPERA_KEY_FP="6C86BE214648376680CA957B11EE8C00B693A745"
 OPERA_PKG="opera-stable"
 OPERA_BIN="opera"
-
-# Brave: Brave's own RPM repo. Not in Fedora or RPM Fusion. The repo serves
-# several signing keys in one brave-core.asc (the long-lived release key is
-# pinned here so rpm_has_key can match what rpm records; the 2025 keys 47D3…
-# and B2A3… import alongside it).
-# Key: Brave Software, Inc. (brave-core.asc)
-#       DBF1 A116 C220 B8C7 164F 9823 0686 B784 2003 8257
-# Single-quoted on purpose: the baseurl uses dnf's $basearch variable, which
-# must reach the written repo file literally.
-BRAVE_REPO_ID="brave-browser"
-BRAVE_REPO_FILE="/etc/yum.repos.d/brave-browser.repo"
-BRAVE_BASEURL='https://brave-browser-rpm-release.s3.brave.com/$basearch'
-BRAVE_GPGKEY="https://brave-browser-rpm-release.s3.brave.com/brave-core.asc"
-BRAVE_KEY_FP="DBF1A116C220B8C7164F98230686B78420038257"
-BRAVE_PKG="brave-browser"
-BRAVE_BIN="brave-browser"
 
 # Obsidian: no official Fedora RPM exists. Terra shipped one for a few hours
 # on 2026-08-09 and removed it the same day across every branch over
@@ -85,24 +73,31 @@ BLIP_DESKTOP="$HOME/.local/share/applications/net.blip.Blip.desktop"
 
 # Web apps. Creation lives in bin/create-webapp.sh — the single
 # implementation used by both this module and by hand, so the two can never
-# drift. It writes ~/.local/share/applications/fm-<slug>.desktop for each
-# selected app, opening it with `brave-browser --app=URL`: a proper PWA
-# window (no tabs, no address bar), plus a named-process symlink
-# (~/.local/bin/pwa-<slug>) and a per-app Brave profile, so each app is
-# identifiable and memory-trackable on its own. Opera cannot do this even
-# though it is Chromium-based — it ignores `--app=` (Omarchy issue #8298,
-# confirmed on Opera 135/137), so a bare Opera launcher just opens another
-# tab. Brave is the web-app host only; the everyday default browser stays
-# Opera.
+# drift.
+#
+# The host is Firefox, through PWAsForFirefox (firefoxpwa): it runs each site
+# in its own window with no tab strip and no address bar, the same native
+# feel Chromium's --app= gives. Firefox has no --app= of its own, and
+# PWAsForFirefox is the mechanism Mozilla ships for exactly this (ADR-009).
+# The everyday default browser stays Opera; the web apps are a separate
+# thing.
+#
+# ONE SHARED PROFILE. The web apps do not get a profile each — they all land
+# in PWAsForFirefox's default profile, so signing in to one signs in to all
+# of them. That is the whole point of the setup.
+#
+# The site must publish a web app manifest; create-webapp.sh finds it (the
+# page's <link rel="manifest">, then the usual well-known paths) and creates
+# the app from it.
 #
 # The apps created here are the ones selected by the installer's management
 # and communication survey questions in lib/installer-ui.sh.
-WEBAPP_DIR="$HOME/.local/share/applications"
+WEBAPP_INDEX_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/fm-fedora/webapps"
 
 # name|url — created only for the entries selected by the installer's
 # management and communication questions (FM_ANSWER_MGMT_APPS /
 # FM_ANSWER_COMM_APPS). Add a line here to offer another app.
-# PWA_APPS array for web apps
+# No manifest URLs: the helper finds the manifest itself.
 PWA_APPS=(
     "Notion|https://www.notion.so"
     "Linear|https://linear.app"
@@ -203,24 +198,82 @@ EOF
 # add_webapp <name> <url>
 #
 # Thin wrapper over bin/create-webapp.sh — the single implementation that
-# writes the launcher entry, so the installer and a hand-run of the helper
-# cannot drift. The wrapper adds only install-run concerns: skip (and record)
-# when Brave is absent, and record a failed creation instead of aborting the
-# run.
+# finds the site's web app manifest and writes the launcher entry, so the
+# installer and a hand-run of the helper cannot drift. The wrapper adds only
+# install-run concerns: skip (and record) when the web-app host is absent,
+# and record a failed creation instead of aborting the run.
 add_webapp() {
     local name="$1" url="$2"
 
-    if ! command -v "$BRAVE_BIN" >/dev/null 2>&1; then
-        warn "Brave not installed — cannot create web app: \"$name\""
+    if ! command -v "$FIREFOXPWA_BIN" >/dev/null 2>&1; then
+        warn "firefoxpwa not installed — cannot create web app: \"$name\""
         fm_record_failure "$name"
         return 0
     fi
 
     if ! ui_exec bash "$FM_FEDORA_PATH/bin/create-webapp.sh" \
-        --name "$name" --url "$url" --out-dir "$WEBAPP_DIR"; then
+        --name "$name" --url "$url"; then
         warn "Web app creation failed: $name"
         fm_record_failure "$name"
     fi
+}
+
+# ── Brave cleanup ──
+#
+# Brave used to be the web-app host, before the web apps moved to Firefox
+# (ADR-009). Its repo and package go, and so do the artefacts the old
+# create-webapp.sh created: a per-app Brave profile directory, a named
+# process symlink per app, and the desktop entries that pointed at them.
+#
+# Brave's own browser profile (~/.config/Brave-Browser) is left alone — that
+# is the user's personal browsing data, not ours to delete.
+cleanup_brave() {
+    local repo_file="/etc/yum.repos.d/brave-browser.repo"
+    local brave_profile_dir="$HOME/.config/brave-pwa"
+    local apps_dir="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
+    local bin_dir="$HOME/.local/bin"
+    local link file icon
+
+    if [[ -f "$repo_file" ]]; then
+        ui_exec sudo rm -f "$repo_file"
+        info "Removed Brave repository file"
+    fi
+
+    if rpm -q brave-browser >/dev/null 2>&1; then
+        if ui_exec sudo dnf remove -y brave-browser; then
+            info "Removed brave-browser"
+        else
+            warn "Could not remove brave-browser"
+            fm_record_failure "Brave removal"
+        fi
+    fi
+
+    if [[ -d "$brave_profile_dir" ]]; then
+        rm -rf "$brave_profile_dir"
+        info "Removed the old Brave web-app profiles"
+    fi
+
+    # The named-process symlinks the old script created for each web app.
+    for link in "$bin_dir"/pwa-*; do
+        [[ -L "$link" ]] || continue
+        if [[ "$(readlink "$link")" == *brave* ]]; then
+            rm -f "$link"
+            info "Removed old web-app launcher: $(basename "$link")"
+        fi
+    done
+
+    # The desktop entries the old script wrote, plus the icons they pointed
+    # at. Matched on the Chromium --app= flag so nothing of ours is missed
+    # and nothing of anyone else's is touched.
+    for file in "$apps_dir"/fm-*.desktop; do
+        [[ -f "$file" ]] || continue
+        if grep -q -- '--app=' "$file" 2>/dev/null; then
+            icon="$(sed -n 's/^Icon=//p' "$file" | head -n1)"
+            rm -f "$file"
+            [[ -n "$icon" && -f "$icon" ]] && rm -f "$icon"
+            info "Removed old web-app entry: $(basename "$file")"
+        fi
+    done
 }
 
 # ── Answers ──
@@ -270,7 +323,7 @@ fi
 # ==============================================================================
 
 # ── a. Browsers ──
-# Google Chrome, Opera and Brave. None ships in Fedora's official repos or
+# Google Chrome and Opera. Neither ships in Fedora's official repos or
 # RPM Fusion, so each gets its own vendor RPM repository, left enabled so the
 # browsers keep updating through a normal `dnf upgrade`.
 # Firefox needs nothing: it is already on Fedora Workstation by default.
@@ -286,10 +339,12 @@ add_vendor_repo "Opera" "$OPERA_REPO_FILE" "$OPERA_REPO_ID" \
     "$OPERA_BASEURL" "$OPERA_GPGKEY" "$OPERA_KEY_FP" \
     "$OPERA_PKG" "$OPERA_BIN"
 
+# ── a2. Brave cleanup ──
+# Brave was the web-app host before the web apps moved to Firefox (ADR-009).
+# Its repo, its package and the artefacts the old web-app helper created all
+# go now.
 ui_step
-add_vendor_repo "Brave" "$BRAVE_REPO_FILE" "$BRAVE_REPO_ID" \
-    "$BRAVE_BASEURL" "$BRAVE_GPGKEY" "$BRAVE_KEY_FP" \
-    "$BRAVE_PKG" "$BRAVE_BIN"
+cleanup_brave
 
 # ── a. Default browser ──
 # Straight after the Opera install, while we know it just landed. Opera is
@@ -328,6 +383,33 @@ else
 fi
 
 # ── b. Web apps ──
+# The host: PWAsForFirefox (firefoxpwa), pinned and SHA-256 verified, from
+# the upstream GitHub release — it is in no Fedora repository. The runtime it
+# needs is a private, patched Firefox that firefoxpwa downloads from Mozilla
+# into the user's data directory; no sudo is involved there.
+#
+# Both steps run on every install and every `fm upgrade`: the tool is a no-op
+# when the pinned version is already there, and the runtime is reused.
+ui_step
+FM_FIREFOXPWA_OK=0
+if firefoxpwa_install; then
+    FM_FIREFOXPWA_OK=1
+else
+    fm_record_failure "firefoxpwa"
+fi
+
+ui_step
+FM_FIREFOXPWA_RUNTIME_OK=0
+if (( FM_FIREFOXPWA_OK )); then
+    if firefoxpwa_runtime_install; then
+        FM_FIREFOXPWA_RUNTIME_OK=1
+    else
+        fm_record_failure "firefoxpwa runtime"
+    fi
+else
+    info "firefoxpwa not installed — skipping the runtime"
+fi
+
 # Only the apps selected in the management and communication survey questions
 # are created. Each answer arrives comma-joined ("Notion, Linear") or as
 # "Skip", so membership is tested against a padded copy of it rather than a
@@ -347,6 +429,8 @@ for ans in "$FM_WEB_APPS_MGMT" "$FM_WEB_APPS_COMM"; do
 done
 if (( FM_WEB_APPS_ENABLED == 0 )); then
     info "Web apps skipped (no apps selected)"
+elif (( FM_FIREFOXPWA_OK == 0 )); then
+    info "Web apps skipped (firefoxpwa not installed)"
 else
     for entry in "${PWA_APPS[@]}"; do
         app_name="${entry%%|*}"
@@ -436,13 +520,36 @@ verify_software_installation() {
         fi
     done
 
-    # Web apps — check that each selected app has its .desktop, its
-    # named-process launch symlink (pwa-<slug>), and an Icon= that resolves
-    # when present. An entry without Icon= is intentional: create-webapp.sh
-    # omits the key before it would ever point at a missing file or a
-    # browser icon.
+    # firefoxpwa — the web-app host. Checked only when the install above
+    # actually tried it, so a skipped step is not reported as a failure.
+    if (( ${FM_FIREFOXPWA_OK:-0} )); then
+        if [[ "$(firefoxpwa_installed_version)" != "$FIREFOXPWA_VERSION" ]]; then
+            warn "firefoxpwa version mismatch: expected ${FIREFOXPWA_VERSION}, got $(firefoxpwa_installed_version)"
+            failed=1
+        fi
+        if ! command -v "$FIREFOXPWA_BIN" >/dev/null 2>&1; then
+            warn "Binary missing: $FIREFOXPWA_BIN"
+            failed=1
+        fi
+    fi
+
+    # The runtime the web app windows run on. The install command above is
+    # the authoritative signal; the filesystem probe only confirms that a
+    # Firefox binary really landed under firefoxpwa's data directory.
+    if (( ${FM_FIREFOXPWA_RUNTIME_OK:-0} )); then
+        if ! firefoxpwa_runtime_present; then
+            warn "firefoxpwa runtime not found under ${XDG_DATA_HOME:-$HOME/.local/share}/firefoxpwa"
+            failed=1
+        fi
+    fi
+
+    # Web apps — each selected app must have an index entry of ours and a
+    # desktop entry that launches it through firefoxpwa. The desktop entry is
+    # written by firefoxpwa, not by us, so it is found by its Exec line
+    # rather than by a file name we would have to guess.
     if [[ "$FM_WEB_APPS_MGMT" != "Skip" || "$FM_WEB_APPS_COMM" != "Skip" ]]; then
-        local slug desktop icon_ref pwa_link
+        local apps_dir="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
+        local slug index_file site_id desktop
         for entry in "${PWA_APPS[@]}"; do
             app_name="${entry%%|*}"
             case ", $FM_WEB_APPS_MGMT, $FM_WEB_APPS_COMM," in
@@ -452,27 +559,34 @@ verify_software_installation() {
 
             slug="$(printf '%s' "$app_name" | tr '[:upper:]' '[:lower:]' | tr -c 'a-z0-9' '-')"
             slug="${slug%-}"
-            desktop="$WEBAPP_DIR/fm-$slug.desktop"
+            index_file="$WEBAPP_INDEX_DIR/${slug}.conf"
 
-            if [[ ! -f "$desktop" ]]; then
-                warn "Web app missing: $desktop"
+            if [[ ! -f "$index_file" ]]; then
+                warn "Web app not recorded: $index_file"
                 failed=1
                 continue
             fi
 
-            # No Icon= is acceptable (creation warned already); one that is
-            # present must resolve to a real file.
-            icon_ref="$(sed -n 's/^Icon=//p' "$desktop" | head -n1)"
-            if [[ -n "$icon_ref" && ! -s "$icon_ref" ]]; then
-                warn "Web app icon missing: $icon_ref"
+            site_id="$(sed -n 's/^site_id=//p' "$index_file" | head -n1)"
+            if [[ -z "$site_id" ]]; then
+                warn "Web app has no id recorded: $index_file"
                 failed=1
+                continue
             fi
 
-            # The launch symlink is what makes each web app its own named
-            # process (pwa-<slug>) for per-app memory tracking.
-            pwa_link="$HOME/.local/bin/pwa-$slug"
-            if [[ ! -L "$pwa_link" ]]; then
-                warn "Web app launch link missing: $pwa_link"
+            desktop="$(grep -lF "site launch ${site_id}" "$apps_dir"/*.desktop 2>/dev/null | head -n1 || true)"
+            if [[ -z "$desktop" ]]; then
+                warn "Web app entry missing for: $app_name (id ${site_id})"
+                failed=1
+                continue
+            fi
+
+            # The icon is written by PWAsForFirefox as a themed icon name
+            # (Icon=FFPWA-<id>), not as a path, so there is no file to
+            # resolve here — the icon theme owns it.
+            icon_ref="$(sed -n 's/^Icon=//p' "$desktop" | head -n1)"
+            if [[ -z "$icon_ref" ]]; then
+                warn "Web app entry has no icon: $app_name"
                 failed=1
             fi
 
@@ -482,6 +596,32 @@ verify_software_installation() {
                 failed=1
             fi
         done
+
+        # One shared profile is the whole point: every web app must live in
+        # the same one, so a single sign-in covers all of them.
+        if (( ${FM_FIREFOXPWA_OK:-0} )); then
+            local profiles
+            profiles="$(firefoxpwa profile list 2>/dev/null || true)"
+            if [[ -z "$profiles" ]]; then
+                warn "firefoxpwa reports no profiles"
+                failed=1
+            fi
+        fi
+    fi
+
+    # Brave must be gone: it was the web-app host before the move to Firefox
+    # (ADR-009), and the artefacts it left behind must not survive either.
+    if [[ -f /etc/yum.repos.d/brave-browser.repo ]]; then
+        warn "Brave repository file still present"
+        failed=1
+    fi
+    if rpm -q brave-browser >/dev/null 2>&1; then
+        warn "brave-browser is still installed"
+        failed=1
+    fi
+    if [[ -d "$HOME/.config/brave-pwa" ]]; then
+        warn "Old Brave web-app profiles still present: $HOME/.config/brave-pwa"
+        failed=1
     fi
 
     # Obsidian — only checked when the Notes category above actually reached

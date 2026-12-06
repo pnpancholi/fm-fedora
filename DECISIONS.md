@@ -1,6 +1,6 @@
 # Architecture Decision Records (ADRs)
 
-*Last updated: 2026-11-23*
+*Last updated: 2026-12-06*
 
 Each record follows: **Context → Decision → Consequences**
 
@@ -191,3 +191,40 @@ Options rejected:
 - ⚠️ Updates arrive through `fm upgrade` (network required), not `dnf upgrade`; a stale Blip is invisible to any package query — `rpm -q` finds nothing, so the verify pass keys off the marker file and `.desktop` instead
 - ⚠️ Uninstall is the script's own `--uninstall` flag; `fm uninstall` is still unimplemented, so Blip is not on its removal list yet
 - 📦 `install/core/05-software-installation.sh` gains category "d. File sharing" plus a Blip block in `verify_software_installation`, gated on `FM_BLIP_ATTEMPTED`
+
+---
+
+## ADR-009: Web apps run on Firefox via PWAsForFirefox, not on a Chromium browser
+
+**Date:** 2026-12-06
+
+**Context:** The workstation turns websites into standalone apps — Notion, Linear, Slack, Discord — each in its own window with no tab strip and no address bar, the way a native app behaves. So far this was done with Chromium's `--app=URL`, first with Google Chrome, then with Brave, each web app getting its own browser profile so it could be tracked as a named process.
+
+Two things were wrong with that. Brave was installed purely to host the web apps, which made a third browser on a desktop that already had Chrome and Opera, and a per-app profile per app meant signing in to six sites separately.
+
+The user wants the web apps on Firefox. Firefox has no `--app=` of its own, so the question is what runs the app windows.
+
+Options rejected:
+- **Plain Firefox, `firefox --new-window <url>`** — no extra dependency at all, but the window keeps the tab strip and the address bar. That is a browser window with a website in it, not an app window, which is the whole point of the feature.
+- **Chromium `--app=` (Chrome, Brave, or ungoogled-chromium)** — works, but it is the thing being moved away from, and ungoogled-chromium in particular is another third-party browser to install and keep updated.
+- **GNOME Web / Epiphany** — a real app mode (`--application-mode`), but it is not Firefox, and it is the Flatpak/Snap-shaped route ADR-007 and ADR-008 both rejected for this project.
+
+**Decision:** Host the web apps on **PWAsForFirefox** (`firefoxpwa`), Mozilla's own mechanism for running a site as a standalone app on Linux. It ships a private, patched Firefox runtime whose windows have no tab strip and no address bar, and it installs **all web apps into one shared profile** — `--profile` is deliberately not passed, so every app lands in the default profile and a single sign-in covers every app.
+
+`firefoxpwa` is packaged in no Fedora repository, so it comes from the upstream GitHub release as a **pinned RPM verified by SHA-256** before dnf sees the file (`lib/firefoxpwa.sh`). The RPM, not just the binary, is required: it also ships the `/usr/share/firefoxpwa/` UserChrome data that is copied into the web app profiles when they are created. Brave is removed: its repository file, its package, and the artefacts the old web-app helper created (the per-app Brave profile directory, the named-process symlinks, and the old desktop entries). Brave's own browser profile is left alone — that is personal browsing data, not ours to delete.
+
+Because `firefoxpwa` installs a web app from the site's *web app manifest*, and sites do not advertise that URL consistently, `bin/create-webapp.sh` finds it: the page's `<link rel="manifest">` first, then the usual well-known paths (`/manifest.json`, `/site.webmanifest`, `/manifest.webmanifest`), accepting the first candidate that really is a JSON manifest. Icons come from the manifest itself, which also drops the Google favicon service the old helper called.
+
+**Consequences:**
+- ✅ Real app windows on Firefox — no tab strip, no address bar — the same feel Chromium's `--app=` gave, from the browser the user actually wants
+- ✅ One sign-in for every web app: the shared profile is the tool's default, not something this project has to set up or keep in sync
+- ✅ Brave is gone, along with the third browser and the per-app profile directories it needed
+- ✅ The icon is the site's own, taken from the manifest — no favicon service, no Google request on the way
+- ✅ `fm webapp add|list|remove` gives the feature a CLI, so a web app is no longer something only the installer can create
+- ⚠️ A second Firefox. PWAsForFirefox downloads and patches its own runtime into the user's data directory; it is not the system Firefox, and it does not share its profile with it. Updates to it arrive through `fm upgrade`, not `dnf upgrade`
+- ⚠️ The tool is upstream, not Fedora: pinned by version and verified by SHA-256, but it is a single-maintainer project and the pin has to be bumped by hand
+- ⚠️ A site with no web app manifest cannot be installed as a web app at all. The helper reports it clearly and the install continues without that app — there is no plain-window fallback, because that would break the one-shared-profile promise
+- ⚠️ `firefoxpwa` installs are not covered by the `firefoxpwa` rpm's own updates — the runtime Mozilla serves is what the PWAs run on, and it is not the system's Firefox
+- 📦 `bin/create-webapp.sh` is rewritten around manifest discovery; `lib/webapp-manifest.py` does the HTML parsing and `lib/firefoxpwa.sh` holds the pin and the install
+- 📦 `install/core/05-software-installation.sh` gains the firefoxpwa install, the runtime install, and a Brave cleanup block, and its web-app verification now checks the shared profile and the `site launch <id>` desktop entries
+

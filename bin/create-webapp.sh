@@ -1,126 +1,326 @@
 #!/usr/bin/env bash
-# Usage: create-webapp.sh --url <URL> [--name <NAME>] [--out-dir <DIR>]
+# Usage: create-webapp.sh --url <URL> [--name <NAME>] [--manifest-url <URL>]
 #
 # The single implementation of "create a web-app launcher": used by the
-# installer (install/core/05-software-installation.sh) and runnable by hand,
+# installer (install/core/05-software-installation.sh) and by `fm webapp add`,
 # so the two can never drift.
 #
-# Browser: Brave, in Chromium's app mode (--app=URL), which opens the site as
-# a proper PWA — its own bare window, no tabs, no address bar. Opera cannot
-# do this: it is Chromium-based but ignores --app= entirely (Omarchy issue
-# #8298, confirmed against Opera 135/137). Each web app gets, so it can be
-# tracked and restarted on its own:
+# Engine: PWAsForFirefox (firefoxpwa) — Mozilla's official way to run a site
+# as a standalone app on Linux. It ships a private, patched Firefox runtime
+# whose windows have no tab strip and no address bar, which is the same
+# native feel Chromium's --app= gave us. Firefox has no --app= of its own,
+# and PWAsForFirefox is the mechanism Mozilla ships for exactly this.
 #
-#   * a NAMED PROCESS — the entry runs Brave through the symlink
-#     ~/.local/bin/pwa-<slug>, so `ps` / the system monitor show `pwa-notion`,
-#     `pwa-linear`, … one clearly-named row each (memory-per-app at a glance);
+# ONE SHARED PROFILE: --profile is deliberately NOT passed to `site install`,
+# so every web app lands in PWAsForFirefox's default profile. That is the
+# whole point — sign in once, and every app is signed in.
 #
-#   * its own PROFILE — --user-data-dir=~/.config/brave-pwa/<slug>, a separate
-#     Brave instance and sign-in context, app-by-app;
+# MANIFEST DISCOVERY: PWAsForFirefox installs a web app from the site's web
+# app manifest, and sites do not advertise that URL consistently. This script
+# finds it:
 #
-#   * its own WINDOW IDENTITY — --class / StartupWMClass = pwa-<slug>, so the
-#     window is grouped and named as the app, not the browser.
+#   1. fetch the page and look for <link rel="manifest" href="...">;
+#   2. if there is no link tag, probe /manifest.json, /site.webmanifest and
+#      /manifest.webmanifest on the site's origin;
+#   3. accept the first candidate that really is a JSON manifest.
 #
-# The native app logo (Google's 128px icon service for the site's host) is
-# saved next to the icons and referenced by absolute path. If it cannot be
-# fetched, the entry is written WITHOUT an Icon= line (generic launcher icon)
-# — never a Brave/browser icon, never a pointer at a missing image.
+# Icons come from the manifest itself, so no favicon service is involved and
+# the launcher shows the site's own icon.
 #
-# `--name` drives the display name, desktop filename, process name and
-# profile directory; without it the name is derived from the URL.
+# `--name` overrides the app name; without it the manifest's short_name (or
+# name) is used, falling back to the host name.
+#
+# Re-running is safe: an app already created for the same URL is updated
+# (manifest and icons refreshed) instead of being created a second time.
 
 set -euo pipefail
 
-# Load helper functions for logging (info/warn/error, write_config_ensure).
-source "$(dirname "${BASH_SOURCE[0]}")/../lib/helpers.sh"
+# Resolve the real path of this script: the installer symlinks bin/* into
+# ~/.local/bin, and a symlink would send "../lib" to the wrong place.
+SOURCE="${BASH_SOURCE[0]}"
+while [[ -L "$SOURCE" ]]; do
+    SOURCE_DIR="$(cd "$(dirname "$SOURCE")" && pwd)"
+    SOURCE="$(readlink "$SOURCE")"
+    [[ "$SOURCE" != /* ]] && SOURCE="${SOURCE_DIR}/${SOURCE}"
+done
+SCRIPT_DIR="$(cd "$(dirname "$SOURCE")" && pwd)"
+FM_FEDORA_PATH="${FM_FEDORA_PATH:-$(cd "$SCRIPT_DIR/.." && pwd)}"
+export FM_FEDORA_PATH
 
-OUT_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
-ICON_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/icons"
+# Load helper functions for logging (info/warn/error, write_config_ensure).
+source "$FM_FEDORA_PATH/lib/helpers.sh"
+
 URL=""
 NAME=""
+MANIFEST_OVERRIDE=""
 
 while [[ $# -gt 0 ]]; do
-  case $1 in
-    --url) URL="$2"; shift 2;;
-    --name) NAME="$2"; shift 2;;
-    --out-dir) OUT_DIR="$2"; shift 2;;
-    *) error "Unknown argument: $1"; exit 1;;
-  esac
+    case $1 in
+        --url)
+            [[ $# -ge 2 ]] || { error "--url needs a value"; exit 1; }
+            URL="$2"; shift 2;;
+        --name)
+            [[ $# -ge 2 ]] || { error "--name needs a value"; exit 1; }
+            NAME="$2"; shift 2;;
+        --manifest-url)
+            [[ $# -ge 2 ]] || { error "--manifest-url needs a value"; exit 1; }
+            MANIFEST_OVERRIDE="$2"; shift 2;;
+        *)
+            error "Unknown argument: $1"; exit 1;;
+    esac
 done
 
 if [[ -z "$URL" ]]; then
-  error "--url is required"
-  exit 1
+    error "--url is required"
+    exit 1
 fi
 
-# Fall back to a name derived from the URL so the script stays usable on its
-# own; the installer always passes --name (e.g. "Notion").
-if [[ -z "$NAME" ]]; then
-  NAME="$(printf '%s' "$URL" | sed -E 's~^https?://~~; s~/.*$~~; s/^www\.//')"
+FIREFOXPWA_BIN="firefoxpwa"
+
+# A plain desktop UA: sites serve a bot page to obvious tooling, and a bot
+# page has no manifest link in it.
+UA="Mozilla/5.0 (X11; Linux x86_64; rv:140.0) Gecko/20100101 Firefox/140.0"
+
+APPS_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
+INDEX_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/fm-fedora/webapps"
+
+# ── Helpers ──
+
+# The origin (scheme://host[:port]) of a URL.
+url_origin() {
+    printf '%s' "$1" | sed -E 's#^([a-zA-Z][a-zA-Z0-9+.-]*://[^/?#]+).*$#\1#'
+}
+
+# The host of a URL, without the leading www.
+url_host() {
+    printf '%s' "$1" | sed -E 's#^[a-zA-Z][a-zA-Z0-9+.-]*://([^/:?#]+).*$#\1#; s#^www\.##'
+}
+
+# A file name slug for a display name.
+slugify() {
+    local slug
+    slug="$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]' | tr -c 'a-z0-9' '-')"
+    printf '%s' "${slug%-}"
+}
+
+# fetch_page <url>
+#
+# One request for both halves: curl prints the effective URL after the body,
+# so redirects are followed without a second round trip. Sets FETCH_BODY and
+# FETCH_URL; returns non-zero when the page could not be fetched.
+fetch_page() {
+    local url="$1" response
+    response="$(curl -fsSL --max-time 20 -A "$UA" -w $'\n%{url_effective}' "$url" 2>/dev/null)" || return 1
+    FETCH_URL="${response##*$'\n'}"
+    FETCH_BODY="${response%$'\n'*}"
+}
+
+# is_json_manifest — true when stdin holds a JSON object.
+#
+# The body is parsed, not sniffed: services that answer a missing manifest
+# with an HTML page would otherwise look like a valid candidate.
+is_json_manifest() {
+    python3 -c '
+import json, sys
+try:
+    data = json.load(sys.stdin)
+except Exception:
+    sys.exit(1)
+sys.exit(0 if isinstance(data, dict) else 1)
+' 2>/dev/null
+}
+
+# manifest_name — the app name a manifest asks for, on stdout.
+manifest_name() {
+    python3 -c '
+import json, sys
+try:
+    data = json.load(sys.stdin)
+except Exception:
+    sys.exit(1)
+if not isinstance(data, dict):
+    sys.exit(1)
+name = data.get("short_name") or data.get("name") or ""
+print(" ".join(str(name).split()))
+' 2>/dev/null
+}
+
+# find_site_id <name> — the id of the installed web app called <name>.
+#
+# PWAsForFirefox writes its own desktop entry, whose Exec line launches the
+# app through `firefoxpwa site launch <id>`. That line is the one stable
+# thing to anchor on: the entry's file name and the id's format are
+# internal details that may change. The entry whose Name= matches wins; if
+# none matches, the most recently written one is used.
+find_site_id() {
+    local want="$1" file id entry_name mtime best="" best_mtime=0
+
+    for file in "$APPS_DIR"/*.desktop; do
+        [[ -f "$file" ]] || continue
+        id="$(grep -oE 'site launch [A-Za-z0-9_-]+' "$file" 2>/dev/null | head -n1 | awk '{print $3}')"
+        [[ -n "$id" ]] || continue
+        entry_name="$(sed -n 's/^Name=//p' "$file" | head -n1)"
+        if [[ "$entry_name" == "$want" ]]; then
+            printf '%s\n' "$id"
+            return 0
+        fi
+        mtime="$(stat -c %Y "$file" 2>/dev/null || echo 0)"
+        if [[ -z "$best" || "$mtime" -gt "$best_mtime" ]]; then
+            best="$id"
+            best_mtime="$mtime"
+        fi
+    done
+
+    [[ -n "$best" ]] || return 1
+    printf '%s\n' "$best"
+}
+
+# index_entry <url> — the index file of the app already created for <url>.
+index_entry() {
+    local url="$1" file stored
+    for file in "$INDEX_DIR"/*.conf; do
+        [[ -f "$file" ]] || continue
+        stored="$(sed -n 's/^url=//p' "$file" | head -n1)"
+        if [[ "$stored" == "$url" ]]; then
+            printf '%s\n' "$file"
+            return 0
+        fi
+    done
+    return 1
+}
+
+# ── 1. The tool must be there ──
+if ! command -v "$FIREFOXPWA_BIN" >/dev/null 2>&1; then
+    error "firefoxpwa not found — cannot create web app: ${NAME:-$URL}"
+    exit 1
 fi
 
-SLUG="$(printf '%s' "$NAME" | tr '[:upper:]' '[:lower:]' | tr -c 'a-z0-9' '-')"
-SLUG="${SLUG%-}"
+mkdir -p "$APPS_DIR" "$INDEX_DIR"
 
-BRAVE_BIN="brave-browser"
-if ! command -v "$BRAVE_BIN" >/dev/null 2>&1; then
-  error "Brave not found — cannot create web app: $NAME"
-  exit 1
-fi
+# ── 2. Find the manifest ──
+MANIFEST_URL=""
+MANIFEST_BODY=""
 
-DESKTOP_FILE="$OUT_DIR/fm-${SLUG}.desktop"
-ICON_PATH="$ICON_DIR/fm-${SLUG}.png"
-PROFILE_DIR="$HOME/.config/brave-pwa/${SLUG}"
-PWA_LINK="$HOME/.local/bin/pwa-${SLUG}"
-
-mkdir -p "$OUT_DIR" "$ICON_DIR" "$PROFILE_DIR" "$(dirname "$PWA_LINK")"
-
-# Named process: the desktop entry launches Brave via this symlink, so the
-# kernel's process name (comm) becomes `pwa-<slug>` and every app shows as its
-# own clearly-named row in `ps` / the system monitor. ln -sfn keeps the step
-# idempotent and follows a Brave upgrade.
-ln -sfn "$(command -v "$BRAVE_BIN")" "$PWA_LINK"
-
-# Native app icon: best effort. Google's 128px icon service for the site's
-# host; any failure removes any partial file and the entry is written with no
-# Icon= line, so it never points at a missing image or a browser icon.
-ICON_LINE=""
-ICON_HOST="$(printf '%s' "$URL" | sed -E 's~^https?://~~; s~/.*$~~; s/^www\.//')"
-if curl -fsSL --max-time 15 \
-    "https://www.google.com/s2/favicons?domain=${ICON_HOST}&sz=128" \
-    -o "$ICON_PATH" 2>/dev/null && [[ -s "$ICON_PATH" ]]; then
-    ICON_LINE="Icon=$ICON_PATH"
+if [[ -n "$MANIFEST_OVERRIDE" ]]; then
+    if ! MANIFEST_BODY="$(curl -fsSL --max-time 20 -A "$UA" "$MANIFEST_OVERRIDE" 2>/dev/null)" \
+        || ! printf '%s' "$MANIFEST_BODY" | is_json_manifest; then
+        error "Not a valid web app manifest: $MANIFEST_OVERRIDE"
+        exit 1
+    fi
+    MANIFEST_URL="$MANIFEST_OVERRIDE"
 else
-    rm -f "$ICON_PATH"
-    info "No app icon for $NAME — leaving a generic launcher icon"
+    # 2a. The page's own <link rel="manifest">.
+    if ! fetch_page "$URL" || [[ -z "${FETCH_BODY:-}" ]]; then
+        error "Could not fetch $URL"
+        exit 1
+    fi
+
+    CANDIDATES=()
+    LINKED="$(printf '%s' "$FETCH_BODY" \
+        | python3 "$FM_FEDORA_PATH/lib/webapp-manifest.py" --base-url "$FETCH_URL" 2>/dev/null || true)"
+    if [[ -n "$LINKED" ]]; then
+        CANDIDATES+=("$LINKED")
+    fi
+
+    # 2b. Well-known paths on the site's origin.
+    ORIGIN="$(url_origin "$FETCH_URL")"
+    for path in /manifest.json /site.webmanifest /manifest.webmanifest; do
+        CANDIDATES+=("${ORIGIN}${path}")
+    done
+
+    for candidate in "${CANDIDATES[@]}"; do
+        body="$(curl -fsSL --max-time 20 -A "$UA" "$candidate" 2>/dev/null || true)"
+        if [[ -n "$body" ]] && printf '%s' "$body" | is_json_manifest; then
+            MANIFEST_URL="$candidate"
+            MANIFEST_BODY="$body"
+            break
+        fi
+    done
+
+    if [[ -z "$MANIFEST_URL" ]]; then
+        error "No web app manifest found for $URL"
+        error "This site cannot be installed as a web app."
+        exit 1
+    fi
 fi
 
-EXEC_LINE="Exec=$PWA_LINK --app=\"$URL\" --user-data-dir=\"$PROFILE_DIR\" --class=pwa-$SLUG --no-first-run --no-default-browser-check"
-COMMENT_LINE="Comment=$NAME web app (Brave app window)"
-
-# Idempotent: write_config_ensure only rewrites when the content changed, so a
-# re-run (or `fm upgrade`) leaves an unchanged entry alone. Built piecewise so
-# a failed icon leaves NO blank line and no Icon= key at all.
-CONTENT="[Desktop Entry]
-Type=Application
-Name=$NAME
-$COMMENT_LINE
-$EXEC_LINE
-"
-if [[ -n "$ICON_LINE" ]]; then
-    CONTENT+="Icon=$ICON_PATH
-"
+# ── 3. The app name ──
+if [[ -z "$NAME" ]]; then
+    NAME="$(printf '%s' "$MANIFEST_BODY" | manifest_name || true)"
 fi
-CONTENT+="Terminal=false
-StartupNotify=true
-Categories=Network;WebBrowser;
-StartupWMClass=pwa-$SLUG"
+if [[ -z "$NAME" ]]; then
+    NAME="$(url_host "$URL")"
+fi
+SLUG="$(slugify "$NAME")"
 
-write_config_ensure "$DESKTOP_FILE" "$CONTENT"
+if [[ -z "$SLUG" ]]; then
+    error "Could not derive a name for $URL"
+    exit 1
+fi
+
+# ── 4. Create or update ──
+EXISTING_INDEX="$(index_entry "$URL" || true)"
+SITE_ID=""
+
+if [[ -n "$EXISTING_INDEX" ]]; then
+    SITE_ID="$(sed -n 's/^site_id=//p' "$EXISTING_INDEX" | head -n1)"
+fi
+
+# The tool's own output is kept: when it refuses a site, the reason is in
+# there, and "it failed" on its own helps nobody.
+FFPWA_OUTPUT=""
+FFPWA_RC=0
+
+if [[ -n "$SITE_ID" ]]; then
+    # Already created: refresh the manifest and the icons instead of
+    # creating a second entry for the same site.
+    info "Updating web app: $NAME"
+    FFPWA_OUTPUT="$("$FIREFOXPWA_BIN" site update "$SITE_ID" --name "$NAME" 2>&1)" || FFPWA_RC=$?
+    if (( FFPWA_RC != 0 )); then
+        # The app may have been removed behind our back. Try again as a
+        # fresh install before giving up on it.
+        info "Re-creating web app: $NAME"
+        FFPWA_RC=0
+        FFPWA_OUTPUT="$("$FIREFOXPWA_BIN" site install "$MANIFEST_URL" \
+            --document-url "$URL" --name "$NAME" 2>&1)" || FFPWA_RC=$?
+        SITE_ID=""
+    fi
+else
+    info "Creating web app: $NAME"
+    FFPWA_OUTPUT="$("$FIREFOXPWA_BIN" site install "$MANIFEST_URL" \
+        --document-url "$URL" --name "$NAME" 2>&1)" || FFPWA_RC=$?
+fi
+
+if (( FFPWA_RC != 0 )); then
+    error "Could not create web app: $NAME"
+    error "Manifest: $MANIFEST_URL"
+    if [[ -n "$FFPWA_OUTPUT" ]]; then
+        error "$FFPWA_OUTPUT"
+    fi
+    exit 1
+fi
+
+# ── 5. Record it ──
+if [[ -z "$SITE_ID" ]]; then
+    SITE_ID="$(find_site_id "$NAME" || true)"
+fi
+if [[ -z "$SITE_ID" ]]; then
+    warn "Could not determine the id of the web app: $NAME"
+    warn "It was created, but 'fm webapp remove' will not find it."
+fi
+
+INDEX_FILE="$INDEX_DIR/${SLUG}.conf"
+CONTENT="name=$NAME
+url=$URL
+manifest_url=$MANIFEST_URL
+site_id=$SITE_ID
+"
+write_config_ensure "$INDEX_FILE" "$CONTENT"
 
 # Make it visible without a logout. Best effort: the file is already on disk,
 # so a missing update-desktop-database only delays the listing.
 if command -v update-desktop-database >/dev/null 2>&1; then
-    update-desktop-database "$OUT_DIR" >/dev/null 2>&1 || true
+    update-desktop-database "$APPS_DIR" >/dev/null 2>&1 || true
 fi
-info "Web app created: $NAME → $DESKTOP_FILE"
+
+info "Web app created: $NAME → $MANIFEST_URL"
