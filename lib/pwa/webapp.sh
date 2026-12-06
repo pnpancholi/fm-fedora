@@ -46,17 +46,6 @@ if ! declare -F info >/dev/null 2>&1; then
     source "$FM_FEDORA_PATH/lib/helpers.sh"
 fi
 
-# shellcheck source=lib/pwa/manifest.sh
-source "$PWA_DIR/manifest.sh"
-# shellcheck source=lib/pwa/icons.sh
-source "$PWA_DIR/icons.sh"
-# shellcheck source=lib/pwa/index.sh
-source "$PWA_DIR/index.sh"
-# shellcheck source=lib/pwa/firefoxpwa.sh
-source "$PWA_DIR/firefoxpwa.sh"
-
-PWA_LINKS_PY="$PWA_DIR/links.py"
-
 # The Python interpreter.
 #
 # The system one first: a version manager's shim on PATH may be tied to a
@@ -72,6 +61,17 @@ done
 if [[ -z "$PWA_PYTHON" ]]; then
     PWA_PYTHON="$(command -v python3 2>/dev/null || true)"
 fi
+
+PWA_LINKS_PY="$PWA_DIR/links.py"
+
+# shellcheck source=lib/pwa/manifest.sh
+source "$PWA_DIR/manifest.sh"
+# shellcheck source=lib/pwa/icons.sh
+source "$PWA_DIR/icons.sh"
+# shellcheck source=lib/pwa/index.sh
+source "$PWA_DIR/index.sh"
+# shellcheck source=lib/pwa/firefoxpwa.sh
+source "$PWA_DIR/firefoxpwa.sh"
 
 # Where the launcher entries live. PWAsForFirefox writes them there itself —
 # this is the same directory the `directories` crate resolves for the user.
@@ -150,7 +150,7 @@ pwa_refresh_desktop_database() {
 pwa_create() {
     local url="${1:-}" name="${2:-}"
     local index_file site_id manifest_url manifest_body final_name
-    local install_manifest icon_url icon_type output rc=0
+    local install_manifest icons icon_count output rc=0
 
     if [[ -z "$url" ]]; then
         error "Usage: pwa_create <url> [name]"
@@ -174,16 +174,29 @@ pwa_create() {
     index_file="$(pwa_index_find "$url" || true)"
     if [[ -n "$index_file" ]]; then
         site_id="$(pwa_index_get "$index_file" site_id)"
-        if [[ -n "$site_id" ]] && pwa_desktop_entry_exists "$site_id"; then
+
+        # An entry with no icons key was written before the built manifest
+        # carried icons and the tool was given a browser user agent. Such an
+        # app was created without a real icon — the tool fell back to one
+        # generated from the app name. It is created again, once, so it picks
+        # up the icons and the user agent. After that the key is there and it
+        # is never touched again.
+        if [[ -z "$(pwa_index_get "$index_file" icons)" ]]; then
+            warn "Web app ${name:-$url} predates the icon fix — recreating it"
+            "$FIREFOXPWA_BIN" site uninstall "$site_id" --quiet >/dev/null 2>&1 || true
+            pwa_index_remove "$index_file"
+            index_file=""
+            site_id=""
+        elif [[ -n "$site_id" ]] && pwa_desktop_entry_exists "$site_id"; then
             info "Web app already installed: $(pwa_index_get "$index_file" name)"
             return 0
+        else
+            # Recorded, but the launcher entry is gone: the app was removed by
+            # hand. Drop the stale record so it does not linger.
+            warn "Web app entry missing for ${name:-$url} — recreating it"
+            "$FIREFOXPWA_BIN" site uninstall "$site_id" --quiet >/dev/null 2>&1 || true
+            pwa_index_remove "$index_file"
         fi
-
-        # Recorded, but the launcher entry is gone: the app was removed by
-        # hand. Drop the stale record so it does not linger.
-        warn "Web app entry missing for ${name:-$url} — recreating it"
-        "$FIREFOXPWA_BIN" site uninstall "$site_id" --quiet >/dev/null 2>&1 || true
-        pwa_index_remove "$index_file"
     fi
 
     # The page, fetched once.
@@ -212,24 +225,22 @@ pwa_create() {
         final_name="$(pwa_url_host "$url")"
     fi
 
+    # The icons the page offers, best first.
+    icons=""
+    if [[ -n "$PWA_PAGE_URL" ]]; then
+        icons="$(pwa_discover_icons || true)"
+    fi
+    icon_count="$(printf '%s\n' "$icons" | grep -c . || true)"
+
     if [[ -n "$manifest_url" ]]; then
         # Route A. The manifest carries the site's own icons; the tool
         # downloads them.
         install_manifest="$manifest_url"
     else
         # Route B. The site has no manifest, so we make one: its URL as the
-        # start URL and its own icon, found on the page.
-        icon_url=""
-        icon_type=""
-        if [[ -n "$PWA_PAGE_URL" ]]; then
-            icon_line="$(pwa_discover_icon || true)"
-            if [[ -n "$icon_line" ]]; then
-                icon_url="${icon_line%%$'\t'*}"
-                icon_type="$(pwa_icon_type "$icon_url" "${icon_line#*$'\t'}")"
-            fi
-        fi
-
-        install_manifest="$(pwa_build_manifest "$url" "$final_name" "$icon_url" "$icon_type")"
+        # start URL and every icon the page offers, so the tool has somewhere
+        # to fall back to when one of them cannot be fetched.
+        install_manifest="$(printf '%s\n' "$icons" | pwa_build_manifest "$url" "$final_name")"
         if [[ -z "$install_manifest" ]]; then
             error "Could not build a manifest for $url"
             return 1
@@ -240,7 +251,8 @@ pwa_create() {
     # there, and "it failed" on its own helps nobody.
     info "Creating web app: $final_name"
     output="$("$FIREFOXPWA_BIN" site install "$install_manifest" \
-        --document-url "$url" --name "$final_name" 2>&1)" || rc=$?
+        --document-url "$url" --name "$final_name" \
+        --user-agent "$PWA_UA" 2>&1)" || rc=$?
 
     if (( rc != 0 )); then
         error "Could not create web app: $final_name"
@@ -261,7 +273,7 @@ pwa_create() {
         warn "It was created, but 'fm webapp remove' will not find it."
     fi
 
-    pwa_index_write "$final_name" "$url" "$install_manifest" "$site_id"
+    pwa_index_write "$final_name" "$url" "$install_manifest" "$site_id" "$icon_count"
 
     pwa_refresh_desktop_database
 

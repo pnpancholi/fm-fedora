@@ -165,10 +165,45 @@ firefoxpwa_runtime_install() {
     return 1
 }
 
-# True when a Firefox runtime exists under firefoxpwa's data directory.
-# Layout check only — the authoritative signal is the install command above.
-firefoxpwa_runtime_present() {
-    local userdata="${XDG_DATA_HOME:-$HOME/.local/share}/firefoxpwa"
-    [[ -d "$userdata" ]] || return 1
-    find "$userdata" -maxdepth 4 -type f -name firefox -print -quit 2>/dev/null | grep -q .
+# ── The tool's own store ──
+#
+# firefoxpwa keeps its record of the profiles and the web apps in a JSON file
+# in its data directory — the same place it writes the launcher entries and
+# the icons. That is a documented location (the `directories` crate resolves
+# it), not a guess at a private one, so it is safe to read.
+
+# firefoxpwa_store_path — the tool's store.
+firefoxpwa_store_path() {
+    printf '%s\n' "${XDG_DATA_HOME:-$HOME/.local/share}/firefoxpwa/config.json"
+}
+
+# firefoxpwa_store_summary — "profile_count<TAB>site_id…" for the shared
+# profile, one line.
+#
+# The profile count is -1 when the store is missing or unreadable, so that a
+# broken store is not mistaken for a store with no profiles.
+firefoxpwa_store_summary() {
+    local store
+    store="$(firefoxpwa_store_path)"
+
+    "$PWA_PYTHON" -c '
+import json, sys
+
+try:
+    with open(sys.argv[1]) as handle:
+        store = json.load(handle)
+except Exception:
+    print(-1)
+    sys.exit(0)
+
+profiles = store.get("profiles") or {}
+print(len(profiles), end="\t")
+
+# The shared profile is the only one there should be. If there is more than
+# one, the apps are split and there is no single list of their ids.
+if len(profiles) == 1:
+    for profile in profiles.values():
+        for site in profile.get("sites") or []:
+            print(site)
+' "$store" 2>/dev/null
 }

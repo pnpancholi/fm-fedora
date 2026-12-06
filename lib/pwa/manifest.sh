@@ -108,42 +108,70 @@ pwa_find_manifest() {
 
 # ── Synthesis ──
 
-# pwa_build_manifest <url> <name> <icon_url> <icon_type>
+# pwa_build_manifest <url> <name>
 #
 # The manifest for a site that publishes none, as a data: URL.
+#
+# The icons are read from stdin, one "<url>\t<type>" per line, best first —
+# every one the page offers, so the tool has somewhere to fall back to when
+# one of them cannot be fetched. Without any, the tool generates an icon
+# from the app name.
 #
 # The start URL is absolute on purpose: a data-URL manifest is resolved
 # against the document URL, so a relative start URL could land outside the
 # site's origin and the tool would refuse it.
 #
-# The icon, when there is one, is the site's own — found on the page and
-# checked before it goes in. Without it the tool generates an icon from the
-# app name.
-#
 # The JSON is percent-encoded rather than base64: the tool's data-url
 # decoder takes both, and this keeps the URL readable in the install log.
 pwa_build_manifest() {
-    local url="$1" name="$2" icon_url="$3" icon_type="$4"
+    local url="$1" name="$2"
 
     "$PWA_PYTHON" -c '
 import json, sys, urllib.parse
 
-url, name, icon_url, icon_type = sys.argv[1:5]
+url, name = sys.argv[1:3]
 
 manifest = {"start_url": url}
 if name:
     manifest["name"] = name
     manifest["short_name"] = name
-if icon_url:
-    manifest["icons"] = [{
-        "src": icon_url,
+
+icons = []
+for line in sys.stdin:
+    line = line.rstrip("\n")
+    if not line:
+        continue
+    parts = line.split("\t")
+    src = parts[0].strip()
+    if not src:
+        continue
+    declared = parts[1].strip() if len(parts) > 1 else ""
+
+    if declared in ("image/png", "image/jpeg", "image/webp", "image/svg+xml"):
+        icon_type = declared
+    elif src.endswith(".svg") or src.endswith(".svgz"):
+        icon_type = "image/svg+xml"
+    elif src.endswith(".jpg") or src.endswith(".jpeg"):
+        icon_type = "image/jpeg"
+    elif src.endswith(".webp"):
+        icon_type = "image/webp"
+    else:
+        icon_type = "image/png"
+
+    icons.append({
+        "src": src,
+        # The tool works out the real size from the image it decodes, and
+        # needs the "any" purpose to accept it.
         "sizes": "any",
-        "type": icon_type or "image/png",
+        "type": icon_type,
         "purpose": "any",
-    }]
+    })
+
+if icons:
+    manifest["icons"] = icons
 
 print("data:application/manifest+json," + urllib.parse.quote(json.dumps(manifest), safe=""))
-' "$url" "$name" "$icon_url" "$icon_type"
+' "$url" "$name"
 }
 
 # ── URLs ──

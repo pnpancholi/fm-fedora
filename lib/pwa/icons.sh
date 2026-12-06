@@ -11,74 +11,81 @@
 # The icon goes into the manifest we build, so the tool fetches it the same
 # way it fetches a manifest icon.
 
-# pwa_discover_icon
+# pwa_discover_icons
 #
-# Prints the best icon the page offers as "<url>\t<type>", or nothing when
-# there is none. Uses the page already fetched (PWA_PAGE_BODY / PWA_PAGE_URL).
+# The icons the page offers, best first, one per line as "<url>\t<type>".
+# Nothing at all when the page has none.
 #
-# The apple-touch-icon is preferred: it is the biggest image a site usually
-# publishes, and it is a PNG almost everywhere. Plain icons come next, the
-# largest first.
-pwa_discover_icon() {
-    local line url type
+# Every one of them is offered to the tool, not just the first: the tool has
+# a fallback chain across the icons it is given, and with a single icon that
+# chain is empty — one failed download and it goes straight to an icon
+# generated from the app name.
+#
+# The apple-touch-icon comes first: it is the biggest image a site usually
+# publishes, and it is a PNG almost everywhere. Plain icons follow, largest
+# first.
+pwa_discover_icons() {
+    local line url type count=0
 
-    line="$(printf '%s' "$PWA_PAGE_BODY" \
-        | "$PWA_PYTHON" "$PWA_LINKS_PY" --base-url "$PWA_PAGE_URL" --kind icons 2>/dev/null | head -n1)"
+    while IFS= read -r line; do
+        [[ -n "$line" ]] || continue
 
-    [[ -n "$line" ]] || return 1
+        url="${line%%$'\t'*}"
+        type="${line#*$'\t'}"
+        type="${type%%$'\t'*}"
 
-    url="${line%%$'\t'*}"
-    type="${line#*$'\t'}"
-    type="${type%%$'\t'*}"
+        [[ -n "$url" ]] || continue
 
-    [[ -n "$url" ]] || return 1
+        printf '%s\t%s\n' "$url" "$type"
+        count=$((count + 1))
 
-    # Check it before it goes into the manifest: the tool should not be the
-    # first to find out that the icon URL is broken.
-    pwa_icon_reachable "$url" || return 1
+        # A page with a dozen icon links is not a thing, but there is no
+        # reason to hand the tool an unbounded list either.
+        if (( count >= 8 )); then
+            break
+        fi
+    done < <(printf '%s' "$PWA_PAGE_BODY" \
+        | "$PWA_PYTHON" "$PWA_LINKS_PY" --base-url "$PWA_PAGE_URL" --kind icons 2>/dev/null)
 
-    printf '%s\t%s\n' "$url" "$type"
+    return 0
 }
 
-# pwa_icon_reachable <url> — true when the URL answers with an image.
-pwa_icon_reachable() {
-    local url="$1" content_type
-
-    content_type="$(curl -fsSL --max-time 20 -A "$PWA_UA" -o /dev/null \
-        -w '%{content_type}' "$url" 2>/dev/null)" || return 1
-
-    case "$content_type" in
-        image/*) return 0 ;;
-        application/octet-stream) return 0 ;;
-        *) return 1 ;;
-    esac
-}
-
-# pwa_icon_type <url> — the media type to declare for an icon URL.
+# pwa_icon_file_exists <site_id>
 #
-# The page's own type attribute is preferred when it says something useful,
-# otherwise it is worked out from the file extension. An unknown extension
-# is declared as a PNG, which is what the icon theme expects.
-pwa_icon_type() {
-    local url="$1" declared="${2:-}" type=""
+# True when the icon for a web app is on disk.
+#
+# The tool writes the launcher entry with a themed icon name, not a path:
+#
+#   Icon=FFPWA-<site_id>
+#   → <data dir>/icons/hicolor/<w>x<h>/apps/FFPWA-<site_id>.png
+#     (or .svg under scalable/ and symbolic/)
+#
+# The icons go into the icon theme itself — the data directory, not the
+# tool's own directory — so that is where they are looked for.
+#
+# Checking that the file is really there is what tells us the launcher will
+# show the site's own logo rather than a generated one.
+pwa_icon_file_exists() {
+    local site_id="$1" icon_dir base
+    local data_home="${XDG_DATA_HOME:-$HOME/.local/share}"
 
-    case "$declared" in
-        image/png)    type="image/png" ;;
-        image/jpeg)   type="image/jpeg" ;;
-        image/webp)   type="image/webp" ;;
-        image/svg+xml) type="image/svg+xml" ;;
-        image/x-icon|application/x-icon|vnd.microsoft.icon) type="image/png" ;;
-    esac
+    [[ -n "$site_id" ]] || return 1
+    icon_dir="$data_home/icons/hicolor"
+    [[ -d "$icon_dir" ]] || return 1
 
-    if [[ -z "$type" ]]; then
-        case "$url" in
-            *.svg|*.svgz)  type="image/svg+xml" ;;
-            *.jpg|*.jpeg)  type="image/jpeg" ;;
-            *.webp)        type="image/webp" ;;
-            *.ico)         type="image/png" ;;
-            *)             type="image/png" ;;
-        esac
-    fi
+    base="FFPWA-${site_id}"
 
-    printf '%s\n' "$type"
+    # Any size will do: the theme picks. 48x48 is the one the spec requires,
+    # and the tool always writes it.
+    for candidate in \
+        "$icon_dir"/*/apps/"$base".png \
+        "$icon_dir"/*/apps/"$base".svg \
+        "$icon_dir"/scalable/apps/"$base".svg \
+        "$icon_dir"/symbolic/apps/"$base".svg; do
+        if [[ -f "$candidate" ]]; then
+            return 0
+        fi
+    done
+
+    return 1
 }

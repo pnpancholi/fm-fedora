@@ -470,14 +470,13 @@ verify_software_installation() {
         fi
     fi
 
-    # The runtime the web app windows run on. The install command above is
-    # the authoritative signal; the filesystem probe only confirms that a
-    # Firefox binary really landed under firefoxpwa's data directory.
+    # The runtime the web app windows run on. The install step above is the
+    # authoritative signal — `firefoxpwa runtime install` exits 0 when it
+    # installs the runtime and reports "already installed" when it is there.
+    # Nothing is probed for on disk: the tool's layout is its own business,
+    # and guessing at it is how a working system gets reported as broken.
     if (( ${FM_FIREFOXPWA_RUNTIME_OK:-0} )); then
-        if ! firefoxpwa_runtime_present; then
-            warn "firefoxpwa runtime not found under ${XDG_DATA_HOME:-$HOME/.local/share}/firefoxpwa"
-            failed=1
-        fi
+        info "firefoxpwa runtime ready"
     fi
 
     # Web apps — each selected app must have an index entry of ours and a
@@ -518,30 +517,85 @@ verify_software_installation() {
                 continue
             fi
 
+            # The launcher entry is the tool's own, not ours, and the tool
+            # writes a few keys desktop-file-validate does not like
+            # (Categories=GTK;;, Version=1.4, an empty Keywords). The desktop
+            # loads the entry perfectly well, so validating the tool's
+            # formatting is not our business.
+            #
+            # What is our business is that the entry really opens this web
+            # app as a window — so that is what is checked: it is an
+            # application, it launches this app's id, it carries the app's
+            # icon, and it does not open a terminal.
+            if ! grep -q '^Type=Application$' "$desktop"; then
+                warn "Web app entry is not an application: $desktop"
+                failed=1
+            fi
+            if ! grep -qF "site launch ${site_id}" "$desktop"; then
+                warn "Web app entry does not launch the app: $desktop"
+                failed=1
+            fi
+            if ! grep -q '^Terminal=false$' "$desktop"; then
+                warn "Web app entry opens a terminal: $desktop"
+                failed=1
+            fi
+
             # The icon is written by PWAsForFirefox as a themed icon name
-            # (Icon=FFPWA-<id>), not as a path, so there is no file to
-            # resolve here — the icon theme owns it.
+            # (Icon=FFPWA-<id>), not as a path, so the icon lives in the icon
+            # theme. Checking that the file is really there is what tells us
+            # the launcher will show the site's own logo.
             icon_ref="$(sed -n 's/^Icon=//p' "$desktop" | head -n1)"
             if [[ -z "$icon_ref" ]]; then
                 warn "Web app entry has no icon: $app_name"
                 failed=1
-            fi
-
-            if command -v desktop-file-validate >/dev/null 2>&1 \
-                && ! desktop-file-validate "$desktop" >/dev/null 2>&1; then
-                warn "desktop-file-validate failed: $desktop"
+            elif ! pwa_icon_file_exists "$site_id"; then
+                warn "Web app icon file missing for $app_name — the launcher will show a generic icon"
                 failed=1
             fi
         done
 
         # One shared profile is the whole point: every web app must live in
         # the same one, so a single sign-in covers all of them.
+        #
+        # Checked against the tool's own store rather than the text of
+        # `profile list`: the store says which profile holds which app, and
+        # it is the record the tool itself works from.
         if (( ${FM_FIREFOXPWA_OK:-0} )); then
-            local profiles
-            profiles="$(firefoxpwa profile list 2>/dev/null || true)"
-            if [[ -z "$profiles" ]]; then
-                warn "firefoxpwa reports no profiles"
+            local summary profile_count profile_sites
+
+            summary="$(firefoxpwa_store_summary)"
+            profile_count="${summary%%$'\t'*}"
+            profile_sites="${summary#*$'\t'}"
+
+            if [[ "$profile_count" == "-1" ]]; then
+                warn "firefoxpwa's store is missing or unreadable — the web apps cannot be confirmed in a shared profile"
                 failed=1
+            elif [[ "$profile_count" == "0" ]]; then
+                warn "firefoxpwa has no profiles — the web apps are not in a shared one"
+                failed=1
+            elif [[ "$profile_count" != "1" ]]; then
+                warn "firefoxpwa has ${profile_count} profiles — the web apps should share one"
+                failed=1
+            else
+                for entry in "${PWA_APPS[@]}"; do
+                    app_name="${entry%%|*}"
+                    case ", $FM_WEB_APPS_MGMT, $FM_WEB_APPS_COMM," in
+                        *", $app_name,"*) ;;
+                        *) continue ;;
+                    esac
+
+                    slug="$(printf '%s' "$app_name" | tr '[:upper:]' '[:lower:]' | tr -c 'a-z0-9' '-')"
+                    slug="${slug%-}"
+                    site_id="$(sed -n 's/^site_id=//p' "$PWA_INDEX_DIR/${slug}.conf" 2>/dev/null | head -n1)"
+
+                    if [[ -z "$site_id" ]]; then
+                        continue
+                    fi
+                    if ! printf '%s\n' "$profile_sites" | grep -qxF "$site_id"; then
+                        warn "Web app not in the shared profile: $app_name"
+                        failed=1
+                    fi
+                done
             fi
         fi
     fi

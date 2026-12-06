@@ -45,13 +45,18 @@ pwa_index_get() {
     sed -n "s/^$2=//p" "$1" | head -n1
 }
 
-# pwa_index_write <name> <url> <manifest> <site_id>
+# pwa_index_write <name> <url> <manifest> <site_id> <icon_count>
 #
 # The manifest is recorded as "generated" when it is the one we made rather
 # than one the site published: a hundred characters of percent encoding says
 # nothing useful in a listing.
+#
+# The icon count says how many icons we found on the page. It is also how an
+# app that predates the icons is recognised: an entry with no icons key at
+# all was written before this field existed, and the app is created again so
+# it picks up the icons and the user agent.
 pwa_index_write() {
-    local name="$1" url="$2" manifest="$3" site_id="$4"
+    local name="$1" url="$2" manifest="$3" site_id="$4" icon_count="$5"
     local slug file content
 
     case "$manifest" in
@@ -66,6 +71,7 @@ pwa_index_write() {
 url=${url}
 manifest_url=${manifest}
 site_id=${site_id}
+icons=${icon_count}
 "
     write_config_ensure "$file" "$content"
 }
