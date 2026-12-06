@@ -219,6 +219,8 @@ A manifest is a nicety, not a requirement: most of the sites in this list publis
 
 **Consequences:**
 - ✅ Real app windows on Firefox — no tab strip, no address bar — the same feel Chromium's `--app=` gave, from the browser the user actually wants
+- ✅ A re-run of the installer is safe: a web app that is already installed is left alone. `site update` would re-download the manifest and every icon in it and fail the whole update if any one request failed, which turns a transient network error into a broken app
+- ✅ No duplicates: the app is keyed by URL in our own index, and an app whose launcher entry was removed by hand is cleaned up and created again rather than installed twice
 - ✅ One sign-in for every web app: the shared profile is the tool's default, not something this project has to set up or keep in sync
 - ✅ The icon is the site's own, taken from the manifest — no favicon service, no Google request on the way. Sites with no manifest get an icon generated from the app name
 - ✅ `fm webapp add|list|remove` gives the feature a CLI, so a web app is no longer something only the installer can create

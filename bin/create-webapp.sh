@@ -195,6 +195,47 @@ index_entry() {
     return 1
 }
 
+# desktop_entry_exists <id> — true when the web app's launcher entry is
+# still on disk.
+#
+# The entry is written by PWAsForFirefox, so it is found by the id in its
+# Exec line rather than by a file name we would have to guess.
+desktop_entry_exists() {
+    local id="$1" file
+    [[ -n "$id" ]] || return 1
+    for file in "$APPS_DIR"/*.desktop; do
+        [[ -f "$file" ]] || continue
+        if grep -qF "site launch ${id}" "$file" 2>/dev/null; then
+            return 0
+        fi
+    done
+    return 1
+}
+
+# write_index — record the app in our own index.
+#
+# Ours, so listing and removing never have to guess at PWAsForFirefox's
+# internal file names, and so a re-run can tell "already installed" from
+# "removed behind our back".
+write_index() {
+    local index_file="$INDEX_DIR/${SLUG}.conf"
+    local content="name=$NAME
+url=$URL
+manifest_url=$MANIFEST_URL
+site_id=$SITE_ID
+"
+    write_config_ensure "$index_file" "$content"
+}
+
+# refresh_desktop_database — make the launcher entry visible without a
+# logout. Best effort: the file is already on disk, so a missing
+# update-desktop-database only delays the listing.
+refresh_desktop_database() {
+    if command -v update-desktop-database >/dev/null 2>&1; then
+        update-desktop-database "$APPS_DIR" >/dev/null 2>&1 || true
+    fi
+}
+
 # ── 1. The tool must be there ──
 if ! command -v "$FIREFOXPWA_BIN" >/dev/null 2>&1; then
     error "firefoxpwa not found — cannot create web app: ${NAME:-$URL}"
@@ -203,7 +244,43 @@ fi
 
 mkdir -p "$APPS_DIR" "$INDEX_DIR"
 
-# ── 2. Find the manifest ──
+# ── 2. Is it already installed? ──
+#
+# Checked before anything else, and before any network request: an app that
+# is already there needs no work, and a re-run of the installer must not
+# depend on the network or on the site still answering.
+#
+# `site update` would re-download the manifest and every icon in it, and
+# fail the whole update if any single one of those requests fails — which
+# would turn a re-run into a broken app over a transient network error. So
+# an app that is already there is left alone.
+#
+# The one case worth acting on: the app is in our index but its launcher
+# entry is gone, which means it was removed behind our back. The stale
+# record is dropped and the app is created again.
+EXISTING_INDEX="$(index_entry "$URL" || true)"
+SITE_ID=""
+if [[ -n "$EXISTING_INDEX" ]]; then
+    SITE_ID="$(sed -n 's/^site_id=//p' "$EXISTING_INDEX" | head -n1)"
+fi
+
+if [[ -n "$SITE_ID" ]] && desktop_entry_exists "$SITE_ID"; then
+    NAME="$(sed -n 's/^name=//p' "$EXISTING_INDEX" | head -n1)"
+    [[ -n "$NAME" ]] || NAME="$(url_host "$URL")"
+    info "Web app already installed: $NAME"
+    exit 0
+fi
+
+if [[ -n "$SITE_ID" ]]; then
+    # Recorded, but the launcher entry is gone: the app was removed by hand.
+    # Drop the stale record so it does not linger.
+    warn "Web app entry missing for ${NAME:-$URL} — recreating it"
+    "$FIREFOXPWA_BIN" site uninstall "$SITE_ID" --quiet >/dev/null 2>&1 || true
+    SITE_ID=""
+    EXISTING_INDEX=""
+fi
+
+# ── 3. Find the manifest ──
 #
 # A manifest is optional. When there is one, it is passed to the tool so the
 # app gets the site's own name, icon and start URL. When there is none, the
@@ -219,7 +296,7 @@ if [[ -n "$MANIFEST_OVERRIDE" ]]; then
     fi
     MANIFEST_URL="$MANIFEST_OVERRIDE"
 else
-    # 2a. The page's own <link rel="manifest">.
+    # 3a. The page's own <link rel="manifest">.
     if fetch_page "$URL"; then
         CANDIDATES=()
         LINKED="$(printf '%s' "$FETCH_BODY" \
@@ -228,7 +305,7 @@ else
             CANDIDATES+=("$LINKED")
         fi
 
-        # 2b. Well-known paths on the site's origin.
+        # 3b. Well-known paths on the site's origin.
         ORIGIN="$(url_origin "$FETCH_URL")"
         for path in /manifest.json /site.webmanifest /manifest.webmanifest; do
             CANDIDATES+=("${ORIGIN}${path}")
@@ -251,7 +328,7 @@ else
     fi
 fi
 
-# ── 3. The app name ──
+# ── 4. The app name ──
 if [[ -z "$NAME" ]]; then
     NAME="$(printf '%s' "$MANIFEST_BODY" | manifest_name || true)"
 fi
@@ -265,14 +342,7 @@ if [[ -z "$SLUG" ]]; then
     exit 1
 fi
 
-# ── 4. Create or update ──
-EXISTING_INDEX="$(index_entry "$URL" || true)"
-SITE_ID=""
-
-if [[ -n "$EXISTING_INDEX" ]]; then
-    SITE_ID="$(sed -n 's/^site_id=//p' "$EXISTING_INDEX" | head -n1)"
-fi
-
+# ── 5. Create it ──
 # The tool's own output is kept: when it refuses a site, the reason is in
 # there, and "it failed" on its own helps nobody.
 FFPWA_OUTPUT=""
@@ -287,25 +357,9 @@ if [[ -n "$MANIFEST_URL" ]]; then
     FFPWA_MANIFEST_ARG=("$MANIFEST_URL")
 fi
 
-if [[ -n "$SITE_ID" ]]; then
-    # Already created: refresh the manifest and the icons instead of
-    # creating a second entry for the same site.
-    info "Updating web app: $NAME"
-    FFPWA_OUTPUT="$("$FIREFOXPWA_BIN" site update "$SITE_ID" --name "$NAME" 2>&1)" || FFPWA_RC=$?
-    if (( FFPWA_RC != 0 )); then
-        # The app may have been removed behind our back. Try again as a
-        # fresh install before giving up on it.
-        info "Re-creating web app: $NAME"
-        FFPWA_RC=0
-        FFPWA_OUTPUT="$("$FIREFOXPWA_BIN" site install "${FFPWA_MANIFEST_ARG[@]}" \
-            --document-url "$URL" --name "$NAME" 2>&1)" || FFPWA_RC=$?
-        SITE_ID=""
-    fi
-else
-    info "Creating web app: $NAME"
-    FFPWA_OUTPUT="$("$FIREFOXPWA_BIN" site install "${FFPWA_MANIFEST_ARG[@]}" \
-        --document-url "$URL" --name "$NAME" 2>&1)" || FFPWA_RC=$?
-fi
+info "Creating web app: $NAME"
+FFPWA_OUTPUT="$("$FIREFOXPWA_BIN" site install "${FFPWA_MANIFEST_ARG[@]}" \
+    --document-url "$URL" --name "$NAME" 2>&1)" || FFPWA_RC=$?
 
 if (( FFPWA_RC != 0 )); then
     error "Could not create web app: $NAME"
@@ -319,7 +373,7 @@ if (( FFPWA_RC != 0 )); then
     exit 1
 fi
 
-# ── 5. Record it ──
+# ── 6. Record it ──
 if [[ -z "$SITE_ID" ]]; then
     SITE_ID="$(find_site_id "$NAME" || true)"
 fi
@@ -328,18 +382,8 @@ if [[ -z "$SITE_ID" ]]; then
     warn "It was created, but 'fm webapp remove' will not find it."
 fi
 
-INDEX_FILE="$INDEX_DIR/${SLUG}.conf"
-CONTENT="name=$NAME
-url=$URL
-manifest_url=$MANIFEST_URL
-site_id=$SITE_ID
-"
-write_config_ensure "$INDEX_FILE" "$CONTENT"
+write_index
 
-# Make it visible without a logout. Best effort: the file is already on disk,
-# so a missing update-desktop-database only delays the listing.
-if command -v update-desktop-database >/dev/null 2>&1; then
-    update-desktop-database "$APPS_DIR" >/dev/null 2>&1 || true
-fi
+refresh_desktop_database
 
-info "Web app created: $NAME → $MANIFEST_URL"
+info "Web app created: $NAME → ${MANIFEST_URL:-$URL}"
