@@ -81,13 +81,13 @@ install_dev_group() {
         return 0
     fi
 
-    if ui_exec sudo dnf install -y "${pkgs[@]}"; then
+    if dnf_install_missing "${pkgs[@]}"; then
         return 0
     fi
 
     ui_note "$label: group install failed — retrying package by package"
     for pkg in "${pkgs[@]}"; do
-        if ui_exec sudo dnf install -y "$pkg"; then
+        if dnf_install_missing "$pkg"; then
             :
         else
             FM_FAILED_DEV_PKGS+=("$pkg")

@@ -68,9 +68,14 @@ OBSIDIAN_DESKTOP_LEGACY="/usr/share/applications/obsidian.desktop"
 # upgrades to the latest release and refuses to touch anything it does not own,
 # so `fm upgrade` keeps Blip current without a repo of ours.
 BLIP_INSTALL_URL="https://static.blip.net/linux/install.sh"
+BLIP_VERSION_URL="https://static.blip.net/linux/latest.json"
 BLIP_APP_DIR="$HOME/.local/opt/blip"
 BLIP_BIN_LINK="$HOME/.local/bin/blip"
 BLIP_DESKTOP="$HOME/.local/share/applications/net.blip.Blip.desktop"
+# The version we last installed, written by us after a successful run so a
+# re-run can compare without hitting the network. The vendor's own marker only
+# says *that* it installed, not *which* version.
+BLIP_VERSION_FILE="$BLIP_APP_DIR/.fm-blip-version"
 
 # Web apps. The implementation lives in lib/pwa/ — the manifest, the icons,
 # the index and the pinned tool, all in one place. This module only decides
@@ -189,8 +194,10 @@ EOF
 
     # -y lets dnf pull the key from gpgkey= without prompting; with
     # gpgcheck=1 a mismatched or unreadable key fails here, cleanly, and we
-    # record it rather than aborting the install.
-    if ! ui_exec sudo dnf install -y "$pkg"; then
+    # record it rather than aborting the install. The repo file above is always
+    # written so updates keep arriving; the package install is skipped when it
+    # is already present.
+    if ! dnf_install_missing "$pkg"; then
         fm_record_failure "$name"
         return 0
     fi
@@ -392,7 +399,7 @@ ui_step
 FM_OBSIDIAN_ATTEMPTED=0
 if enable_copr_try "$OBSIDIAN_COPR"; then
     FM_OBSIDIAN_ATTEMPTED=1
-    if ! ui_exec sudo dnf install -y "$OBSIDIAN_PKG"; then
+    if ! dnf_install_missing "$OBSIDIAN_PKG"; then
         # Recorded before the verify pass so a failed install still lands in
         # the end-of-run summary, exactly like the browsers above.
         fm_record_failure "Obsidian"
@@ -415,12 +422,53 @@ fi
 # failed install instead of passing silently on a category that never ran.
 ui_step
 FM_BLIP_ATTEMPTED=1
-# bash -o pipefail: without it a failed curl leaves an empty script and bash
-# exits 0, so a dead network would read as a successful install.
-if ! ui_exec bash -o pipefail -c "curl -fsSL '$BLIP_INSTALL_URL' | bash"; then
-    # Recorded before the verify pass so a failed install lands in the
-    # end-of-run summary, exactly like the browsers and Obsidian above.
-    fm_record_failure "Blip"
+
+# blip_latest_version — the version string from the vendor's latest.json.
+# Prints nothing and returns non-zero when it cannot be read, so a broken
+# network check falls through to the installer rather than skipping an upgrade.
+blip_latest_version() {
+    local json version
+    json="$(curl -fsSL --max-time 20 "$BLIP_VERSION_URL" 2>/dev/null)" || return 1
+    # The vendor publishes a plain version field; accept the common spellings
+    # so a key rename does not silently disable updates.
+    version="$(printf '%s\n' "$json" \
+        | sed -nE 's/.*"(version|latest_version|tag)"[[:space:]]*:[[:space:]]*"[v]?([^"]+)".*/\2/p' \
+        | head -n1)"
+    [[ -n "$version" ]] || return 1
+    printf '%s\n' "$version"
+}
+
+# Fetched once, for both the compare and the version we record after install.
+# A failure here is harmless: blip_latest stays empty, the install runs, and
+# the next run re-checks.
+blip_latest="$(blip_latest_version || true)"
+
+FM_BLIP_UP_TO_DATE=0
+if [[ -f "$BLIP_VERSION_FILE" && -n "$blip_latest" ]]; then
+    blip_installed_version="$(cat "$BLIP_VERSION_FILE" 2>/dev/null || true)"
+    if [[ -n "$blip_installed_version" && "$blip_installed_version" == "$blip_latest" ]]; then
+        FM_BLIP_UP_TO_DATE=1
+        info "Blip already at latest version: $blip_latest"
+    fi
+fi
+
+if (( FM_BLIP_UP_TO_DATE )); then
+    :
+else
+    # bash -o pipefail: without it a failed curl leaves an empty script and bash
+    # exits 0, so a dead network would read as a successful install.
+    if ! ui_exec bash -o pipefail -c "curl -fsSL '$BLIP_INSTALL_URL' | bash"; then
+        # Recorded before the verify pass so a failed install lands in the
+        # end-of-run summary, exactly like the browsers and Obsidian above.
+        fm_record_failure "Blip"
+    else
+        # Record the version we just installed. Best effort: the marker file is
+        # a cache, not the source of truth — a failure only means the next run
+        # re-checks and re-runs the installer.
+        if [[ -n "${blip_latest:-}" ]]; then
+            printf '%s\n' "$blip_latest" > "$BLIP_VERSION_FILE" 2>/dev/null || true
+        fi
+    fi
 fi
 
 # Best effort: the installer writes ~/.local/share/applications itself but

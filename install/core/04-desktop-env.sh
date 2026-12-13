@@ -35,7 +35,7 @@ DROPIN="$DROPIN_DIR/memory.conf"
 # 1. COPR + package
 ui_step
 enable_copr "scottames/vicinae"
-ui_exec sudo dnf install -y "$VICINAE_PKG"
+dnf_install_missing "$VICINAE_PKG"
 
 # 2. Theme. Vicinae drops files into the user theme dir at startup and hot
 #    reloads on change; the id is the filename without .toml.
@@ -76,20 +76,29 @@ fi
 #    release, so a failure here is logged and skipped instead of aborting the
 #    desktop layer with a stack of dnf errors.
 #
-#    Any existing Ghostty build is removed first. Terra ships Ghostty as a split
-#    set (ghostty + ghostty-bash-completion/-shell-integration/-terminfo/… +
-#    libghostty-vt) and the scottames 1.4.0 single-package build owns those same
-#    files, so upgrading over it fails the RPM transaction on file conflicts.
-#    Keeping Terra out of the install transaction stops its set coming back.
+#    Terra ships Ghostty as a split set (ghostty + ghostty-bash-completion/
+#    -shell-integration/-terminfo/… + libghostty-vt) and the scottames 1.4.0
+#    single-package build owns those same files, so upgrading over it fails the
+#    RPM transaction on file conflicts. The split set is the signal to remove;
+#    a lone `ghostty` package is the scottames build and needs no work.
 ui_step
 GHOSTTY_OK=0
 if enable_copr_try "scottames/ghostty"; then
-    mapfile -t ghostty_installed_pkgs < <(rpm -qa --qf '%{NAME}\n' | grep -E '^(lib)?ghostty' | sort -u)
-    if (( ${#ghostty_installed_pkgs[@]} > 0 )); then
-        info "Removing existing Ghostty packages: ${ghostty_installed_pkgs[*]}"
+    mapfile -t ghostty_split_pkgs < <(rpm -qa --qf '%{NAME}\n' \
+        | grep -E '^(ghostty-|libghostty)' | sort -u)
+    if (( ${#ghostty_split_pkgs[@]} > 0 )); then
+        # A Terra split set is present: remove it before installing the
+        # single-package build, or the transaction dies on file conflicts.
+        mapfile -t ghostty_installed_pkgs < <(rpm -qa --qf '%{NAME}\n' \
+            | grep -E '^(lib)?ghostty' | sort -u)
+        info "Removing Terra Ghostty packages: ${ghostty_installed_pkgs[*]}"
         ui_exec_quiet sudo dnf remove -y "${ghostty_installed_pkgs[@]}"
     fi
-    if ui_exec_quiet sudo dnf install -y --disablerepo='terra*' "$GHOSTTY_PKG"; then
+    if pkg_installed "$GHOSTTY_PKG"; then
+        # Already the single-package build: nothing to remove or reinstall.
+        GHOSTTY_OK=1
+        info "$GHOSTTY_PKG already installed"
+    elif dnf_install_missing --disablerepo='terra*' "$GHOSTTY_PKG"; then
         GHOSTTY_OK=1
     else
         warn "Ghostty install failed — skipping (Mod+Return will have no terminal)"
@@ -103,7 +112,7 @@ fi
 #     other active module installs it.
 
 ui_step
-ui_exec sudo dnf install -y "$CONTROL_CENTER_PKG"
+dnf_install_missing "$CONTROL_CENTER_PKG"
 # 7. Ghostty config. Colours are inline (Monochrome palette), so no theme file
 #    lookup can resolve to the wrong thing.
 ui_step

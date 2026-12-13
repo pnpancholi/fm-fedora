@@ -56,12 +56,14 @@ fi
 #    layers (Waybar, SwayNC, Ghostty, Vicinae, gtklock, …) are installed by
 #    their own parked modules.
 install_umbriel() {
-    ui_exec sudo dnf install -y --enablerepo='terra*' \
+    # Only the missing packages; a re-run must not reinstall (and possibly
+    # restart) a compositor under a live session — ADR-004.
+    dnf_install_missing --enablerepo='terra*' \
         "$UMBRIEL_PKG" "$UMBRIEL_PORTAL_PKG" || return 1
 
     # xdg-desktop-portal is the front end Umbriel's backend plugs into; the GTK
     # backend covers the portals Umbriel does not implement itself.
-    ui_exec sudo dnf install -y xdg-desktop-portal xdg-desktop-portal-gtk || return 1
+    dnf_install_missing xdg-desktop-portal xdg-desktop-portal-gtk || return 1
 }
 
 ui_step

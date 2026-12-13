@@ -27,7 +27,7 @@ fi
 
 # 1. Package
 ui_step
-ui_exec sudo dnf install -y "$NOCTALIA_PKG"
+dnf_install_missing "$NOCTALIA_PKG"
 
 # 2. Wallpaper. Wired into config.toml as wallpaper.default.path.
 #    Always copy so re-runs and `fm upgrade` pick up a changed source file.

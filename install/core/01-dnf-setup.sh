@@ -13,7 +13,7 @@ fi
 # RPM Fusion first: these are repo files only, safe to add in any session.
 # Doing this before the upgrade means the upgrade also sees RPM Fusion packages.
 ui_step
-if ! dnf repolist | grep -q rpmfusion-free; then
+if ! rpm -q rpmfusion-free-release >/dev/null 2>&1; then
   ui_exec sudo dnf install -y \
     "https://mirrors.rpmfusion.org/free/fedora/rpmfusion-free-release-$(rpm -E %fedora).noarch.rpm" \
     "https://mirrors.rpmfusion.org/nonfree/fedora/rpmfusion-nonfree-release-$(rpm -E %fedora).noarch.rpm"

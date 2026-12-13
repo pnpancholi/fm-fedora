@@ -113,6 +113,63 @@ write_config_ensure() {
     fi
 }
 
+# ── Install helpers ──
+#
+# A re-run (`fm upgrade`, or a second `install.sh`) should never pay for a dnf
+# transaction when every package it wants is already in the rpmdb. One dnf call
+# costs a metadata resolve against every enabled repo plus its own transaction;
+# on a VM that is a noticeable pause per call, and there are ~15 call sites in
+# the modules. These helpers filter to what is missing first and skip the call
+# entirely when nothing is missing.
+
+# pkg_installed <package> — true when <package> is in the rpmdb.
+pkg_installed() {
+    [[ -n "$1" ]] && rpm -q "$1" >/dev/null 2>&1
+}
+
+# dnf_install_missing [<dnf option>...] <package>...
+#
+# Installs only the packages that are not installed yet, in a single dnf
+# transaction. Arguments starting with `-` are passed to dnf as options; the
+# rest are package names:
+#
+#   dnf_install_missing --disablerepo='terra*' "$GHOSTTY_PKG"
+#
+# Returns 0 when everything is present (no dnf call) or when dnf succeeds.
+# A failed transaction is returned to the caller, which decides how to report
+# it — this helper never aborts the install.
+dnf_install_missing() {
+    local -a opts=() pkgs=() missing=()
+    local arg
+
+    # Classify by shape so both `dnf_install_missing pkg` and
+    # `dnf_install_missing -- --disablerepo=x pkg` work: options start with a
+    # dash, package names never do. `--` is just a separator we can ignore.
+    while (( $# )); do
+        arg="$1"; shift
+        [[ "$arg" == "--" ]] && continue
+        if [[ "$arg" == -* ]]; then
+            opts+=("$arg")
+        else
+            pkgs+=("$arg")
+        fi
+    done
+
+    local pkg
+    for pkg in "${pkgs[@]}"; do
+        pkg_installed "$pkg" || missing+=("$pkg")
+    done
+
+    if (( ${#missing[@]} == 0 )); then
+        if (( ${#pkgs[@]} > 0 )); then
+            info "Already installed: ${pkgs[*]}"
+        fi
+        return 0
+    fi
+
+    ui_exec sudo dnf install -y "${opts[@]}" "${missing[@]}"
+}
+
 enable_copr() {
     local copr_name="$1"
     local repo_file="/etc/yum.repos.d/_copr:copr.fedorainfracloud.org:${copr_name//\//:}.repo"

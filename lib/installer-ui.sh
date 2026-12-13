@@ -78,6 +78,8 @@ ui_init() {
     FM_UI_LOG="${FM_UI_LOG:-$FM_FEDORA_PATH/install.log}"
     mkdir -p "$(dirname "$FM_UI_LOG")"
     : > "$FM_UI_LOG"
+    FM_UI_LAST_TS="$(date +%s)"
+    FM_UI_LAST_LABEL="startup"
     ui_draw
 }
 
@@ -87,6 +89,20 @@ ui_step() {
         local src="${BASH_SOURCE[1]:-}"
         label="$(basename "${src:-working}" .sh)"
     fi
+
+    # Per-step timing goes to the install log, not the screen: the progress bar
+    # stays clean, and a slow step can be found after the run without a rerun.
+    # A step's time is measured from the previous ui_step (or ui_init).
+    local now elapsed
+    now="$(date +%s)"
+    if (( ${FM_UI_LAST_TS:-0} > 0 )); then
+        elapsed=$(( now - FM_UI_LAST_TS ))
+        printf '[timing] %s — %ss\n' "${FM_UI_LAST_LABEL:-startup}" "$elapsed" \
+            >> "$FM_UI_LOG" 2>/dev/null || true
+    fi
+    FM_UI_LAST_TS="$now"
+    FM_UI_LAST_LABEL="$label"
+
     FM_UI_LABEL="$label"
     FM_UI_CURRENT=$(( FM_UI_CURRENT + 1 ))
     if (( FM_UI_TOTAL > 0 && FM_UI_CURRENT > FM_UI_TOTAL )); then
@@ -113,6 +129,13 @@ ui_exec_quiet() {
 }
 
 ui_finish() {
+    local now elapsed
+    now="$(date +%s)"
+    if (( ${FM_UI_LAST_TS:-0} > 0 )); then
+        elapsed=$(( now - FM_UI_LAST_TS ))
+        printf '[timing] %s — %ss\n' "${FM_UI_LAST_LABEL:-startup}" "$elapsed" \
+            >> "$FM_UI_LOG" 2>/dev/null || true
+    fi
     FM_UI_CURRENT="$FM_UI_TOTAL"
     FM_UI_LABEL="Done"
     ui_draw
