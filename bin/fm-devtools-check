@@ -1,0 +1,76 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# fm-devtools-check — verify the developer toolchain.
+#
+# The installer runs this same check at the end of the dev tools module, so
+# `fm install` and `fm upgrade` end with the report on screen. This script is
+# the standalone version of it: run it any time to see the state of the
+# toolchain without reinstalling anything.
+#
+#   fm-devtools-check          the full report
+#   fm-devtools-check --quiet  only the failures and the summary
+#
+# Exit status: 0 when nothing failed, 1 when a check failed, 2 when the
+# check could not run at all (not a Fedora machine, rpm missing).
+
+# The script may be run from a checkout or from the installed copy in
+# ~/.local/bin, which is a symlink. Follow the symlink to find the
+# repository, and prefer it over the installed copy when the installed copy
+# is not there.
+_self="${BASH_SOURCE[0]}"
+while [[ -L "$_self" ]]; do
+    _target="$(readlink "$_self")"
+    case "$_target" in
+        /*) _self="$_target" ;;
+        *)  _self="$(dirname "$_self")/$_target" ;;
+    esac
+done
+_repo="$(cd "$(dirname "$_self")/.." && pwd)"
+
+FM_FEDORA_PATH="${FM_FEDORA_PATH:-$HOME/.local/share/fm-fedora}"
+if [[ ! -f "$FM_FEDORA_PATH/lib/dev-toolchain.sh" ]] \
+    && [[ -f "$_repo/lib/dev-toolchain.sh" ]]; then
+    FM_FEDORA_PATH="$_repo"
+fi
+export FM_FEDORA_PATH
+
+if [[ ! -f "$FM_FEDORA_PATH/lib/dev-toolchain.sh" ]]; then
+    printf 'fm-devtools-check: cannot find %s\n' "$FM_FEDORA_PATH/lib/dev-toolchain.sh" >&2
+    exit 2
+fi
+
+# shellcheck source=lib/dev-toolchain.sh
+source "$FM_FEDORA_PATH/lib/dev-toolchain.sh"
+
+if ! command -v rpm >/dev/null 2>&1; then
+    printf 'fm-devtools-check: rpm is not available — this check runs on Fedora\n' >&2
+    exit 2
+fi
+
+QUIET=0
+if [[ "${1:-}" == "--quiet" ]]; then
+    QUIET=1
+fi
+
+devtoolchain_check
+
+printf 'Developer toolchain check\n\n'
+
+if (( QUIET )); then
+    for line in "${DEV_CHECK_LINES[@]}"; do
+        case "$line" in
+            fail\|*) printf '  FAIL  %s\n' "${line#*|}" ;;
+            warn\|*) printf '  WARN  %s\n' "${line#*|}" ;;
+        esac
+    done
+    printf '\n%d passed, %d warning(s), %d failed\n' \
+        "$DEV_CHECK_PASS" "$DEV_CHECK_WARN" "$DEV_CHECK_FAIL"
+else
+    devtoolchain_report
+fi
+
+if (( DEV_CHECK_FAIL )); then
+    exit 1
+fi
+exit 0

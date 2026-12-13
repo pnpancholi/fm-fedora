@@ -37,8 +37,24 @@ bash ~/.local/share/fm-fedora/boot.sh
 - ✅ Fully upgrades system packages
 - ✅ Installs Obsidian from the kmf COPR (no official Fedora RPM exists)
 - ✅ Installs Blip from the vendor's official installer — File sharing category (no RPM, no Flatpak, no Snap)
-- ✅ Turns websites into standalone app windows on Firefox (Notion, Linear, Slack, …) — no tabs, no address bar (never shown, even for out-of-scope links), in one shared profile, so you sign in once
+- ✅ Turns websites into standalone app windows on Firefox (Notion, Linear, Slack, …) — no tabs, no address bar, one shared profile, so you sign in once
+- ✅ Installs a developer toolchain — git, Docker CE, compilers, debuggers, language runtimes and the command-line tools a workstation needs — gated on the "crafting software?" question, and verifies itself afterwards
 - 🚧 Extensible — add your own modules in `install/core/`
+
+## Checking the developer toolchain
+
+The installer verifies the toolchain at the end of the dev tools module and
+prints the report. The same check runs on demand:
+
+```bash
+fm-devtools-check          # full report
+fm-devtools-check --quiet  # only the failures
+```
+
+It checks every package, every command on the `PATH`, Docker's repository and
+signing key, the daemon, the `docker` group and the `mise` wiring in your
+shell. It exits non-zero when something is missing, so it also works as a
+smoke test.
 
 ## Architecture
 
@@ -47,6 +63,8 @@ boot.sh          →  Bootstrap: clones repo, installs git, keeps sudo alive
 install.sh       →  Main entry: runs all scripts in install/core/ in order
 install/core/    →  Numbered modules (01-dnf-setup.sh, 02-*, etc.)
 lib/helpers.sh   →  Shared logging (info/success/warn/error) + banner
+lib/dev-toolchain.sh → Developer toolchain: package lists, package→command
+                        mapping, and the check routine
 ```
 
 Each core module is sourced in lexical order. See `DECISIONS.md` for design rationale.
@@ -58,11 +76,12 @@ fm-fedora/
 ├── boot.sh                 # Bootstrap entry point
 ├── install.sh              # Main installer
 ├── lib/
-│   └── helpers.sh          # Logging + banner utilities
+│   ├── helpers.sh          # Logging + banner utilities
+│   └── dev-toolchain.sh    # Developer toolchain: packages, mapping, checks
 ├── install/
 │   └── core/
 │       └── 01-dnf-setup.sh # DNF tuning, RPM Fusion, system upgrade
-├── bin/                    # Reserved: future user-facing CLI tools
+├── bin/                    # User-facing CLI tools (fm, fm-devtools-check, …)
 ├── config/                 # Reserved: future config files (user overrides)
 └── docs/                   # Documentation (architecture, adding modules, etc.)
 ```
