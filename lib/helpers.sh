@@ -175,9 +175,16 @@ enable_copr() {
     local repo_file="/etc/yum.repos.d/_copr:copr.fedorainfracloud.org:${copr_name//\//:}.repo"
     if [[ -f "$repo_file" ]]; then
         info "COPR already enabled: $copr_name"
-    else
-        ui_exec sudo dnf copr enable -y "$copr_name"
+        return 0
     fi
+    # A COPR that cannot be enabled — no network, a chroot that does not exist
+    # for this release — is a warning, not an abort. The package install that
+    # follows will report it, and the rest of the install continues.
+    if ! ui_exec sudo dnf copr enable -y "$copr_name"; then
+        warn "Could not enable COPR: $copr_name — see the install log"
+        return 0
+    fi
+    return 0
 }
 
 # Same as enable_copr, but a failure is logged quietly and returned to the

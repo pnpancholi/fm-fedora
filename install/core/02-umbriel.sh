@@ -29,8 +29,12 @@ disable_terra() {
     FM_TERRA_DISABLED=1
     for repo_file in /etc/yum.repos.d/terra*.repo; do
         [[ -f "$repo_file" ]] || continue
-        sudo sed -i -E 's/^enabled[[:space:]]*=[[:space:]]*1.*/enabled=0/' "$repo_file"
+        # Never let this fail loudly: it runs on the EXIT trap path, where a
+        # failure here would mask whatever went wrong earlier.
+        sudo sed -i -E 's/^enabled[[:space:]]*=[[:space:]]*1.*/enabled=0/' "$repo_file" \
+            >/dev/null 2>&1 || true
     done
+    return 0
 }
 
 # 1. Terra repository — Umbriel has no Fedora package.
@@ -38,18 +42,28 @@ ui_step
 if ! rpm -q terra-release >/dev/null 2>&1; then
     # --nogpgcheck here applies ONLY to fetching terra-release itself.
     # Package installs below are GPG-checked and gated in step 1a.
-    ui_exec sudo dnf install -y --nogpgcheck \
+    if ! ui_exec sudo dnf install -y --nogpgcheck \
         --repofrompath "${TERRA_REPO_ID},${TERRA_URL}" terra-release
+    then
+        warn "Could not install terra-release — see the install log"
+        FM_MODULE_FAILED+=(Umbriel)
+        disable_terra
+        return 0
+    fi
 fi
 
 # 1a. Gate: never install from a third-party repo that skips signature checks.
 #     Terra's repo file may omit gpgcheck entirely; an absent setting inherits
 #     dnf's default (gpgcheck=True), so only an explicit gpgcheck=0 blocks.
 if grep -rhqE '^gpgcheck=0' /etc/yum.repos.d/terra*.repo 2>/dev/null; then
+    # A refusal to install from an unverified repo is the point of this gate.
+    # It stops this module, not the whole install: the rest of the workstation
+    # is unaffected by a third-party repo's verification setting.
     error "Terra repo has gpgcheck=0 — refusing to install from it"
     error "Fix /etc/yum.repos.d/terra*.repo before re-running"
     disable_terra
-    return 1
+    FM_MODULE_FAILED+=(Umbriel)
+    return 0
 fi
 
 # 2. Install compositor and its portal backend. No session tools: the shell
@@ -69,16 +83,19 @@ install_umbriel() {
 ui_step
 if ! install_umbriel; then
     disable_terra
-    error "Umbriel installation failed — see the install log"
-    return 1
+    # Warn and continue: the compositor is the biggest piece, but a failed
+    # download must not take the rest of the workstation install down with it.
+    # The module is reported as failed and the summary says so.
+    warn "Umbriel installation failed — see the install log"
+    FM_MODULE_FAILED+=(Umbriel)
 fi
 disable_terra
 
-command -v umbriel >/dev/null 2>&1 || {
+if ! command -v umbriel >/dev/null 2>&1; then
     disable_terra
-    error "umbriel binary not found after install"
-    return 1
-}
+    warn "umbriel binary not found after install"
+    FM_MODULE_FAILED+=(Umbriel)
+fi
 
 # 3. Config. Umbriel never creates a user config on its own.
 ui_step
@@ -101,7 +118,7 @@ if lspci | grep -qi nvidia; then
     if grep -q '^# NVIDIA (auto-detected)$' "$HOME/.config/environment.d/umbriel.conf" 2>/dev/null; then
         info "NVIDIA env vars already present"
     else
-        ui_exec sudo tee -a "$HOME/.config/environment.d/umbriel.conf" <<'EOF'
+        ui_exec sudo tee -a "$HOME/.config/environment.d/umbriel.conf" <<'EOF' || true
 
 # NVIDIA (auto-detected)
 LIBVA_DRIVER_NAME=nvidia
@@ -153,9 +170,12 @@ verify_umbriel_install() {
         fi
     fi
 
+    # Warn and continue, never abort: a missing package or a config that did
+    # not validate must not take the rest of the workstation install down.
+    # The failures are reported above; the run continues.
     if [[ $failed -ne 0 ]]; then
-        error "Umbriel verification failed. Check warnings above."
-        return 1
+        ui_note "${c_warn}⚠${c_reset} Umbriel: verification found problems — see the warnings above"
+        return 0
     fi
 }
 

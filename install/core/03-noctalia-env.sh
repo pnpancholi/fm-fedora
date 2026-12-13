@@ -21,13 +21,18 @@ PALETTE_DEST="$HOME/.config/noctalia/palettes/Monochrome.json"
 # Noctalia is in Fedora's own repos from 44 on; the project targets 45.
 FEDORA_RELEASE="$(rpm -E %fedora)"
 if [[ "$FEDORA_RELEASE" -lt 44 ]]; then
+    # Not supported on this release: the module stops, the install continues.
     error "Noctalia needs Fedora 44+ (this is Fedora $FEDORA_RELEASE)"
-    return 1
+    FM_MODULE_FAILED+=(Noctalia)
+    return 0
 fi
 
 # 1. Package
 ui_step
-dnf_install_missing "$NOCTALIA_PKG"
+if ! dnf_install_missing "$NOCTALIA_PKG"; then
+    warn "Noctalia could not be installed — see the install log"
+    FM_MODULE_FAILED+=(Noctalia)
+fi
 
 # 2. Wallpaper. Wired into config.toml as wallpaper.default.path.
 #    Always copy so re-runs and `fm upgrade` pick up a changed source file.
@@ -46,8 +51,11 @@ fi
 #    with [theme] source = "custom".
 ui_step
 if [[ ! -f "$PALETTE_SRC" ]]; then
+    # A file missing from the repo is a packaging mistake, not a reason to
+    # take the whole install down. The module stops; the run continues.
     error "Palette missing in repo: $PALETTE_SRC"
-    return 1
+    FM_MODULE_FAILED+=(Noctalia)
+    return 0
 fi
 write_config_ensure "$PALETTE_DEST" "$(cat "$PALETTE_SRC")"
 
@@ -93,9 +101,12 @@ verify_noctalia_install() {
         fi
     fi
 
+    # Warn and continue, never abort: a missing package or a config that did
+    # not validate must not take the rest of the workstation install down.
+    # The failures are reported above; the run continues.
     if [[ $failed -ne 0 ]]; then
-        error "Noctalia verification failed. Check warnings above."
-        return 1
+        ui_note "${c_warn}⚠${c_reset} Noctalia: verification found problems — see the warnings above"
+        return 0
     fi
 }
 

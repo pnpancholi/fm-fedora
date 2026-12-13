@@ -35,14 +35,20 @@ DROPIN="$DROPIN_DIR/memory.conf"
 # 1. COPR + package
 ui_step
 enable_copr "scottames/vicinae"
-dnf_install_missing "$VICINAE_PKG"
+if ! dnf_install_missing "$VICINAE_PKG"; then
+    warn "Vicinae could not be installed — see the install log"
+    FM_MODULE_FAILED+=(Desktop)
+fi
 
 # 2. Theme. Vicinae drops files into the user theme dir at startup and hot
 #    reloads on change; the id is the filename without .toml.
 ui_step
 if [[ ! -f "$THEME_SRC" ]]; then
+    # A file missing from the repo is a packaging mistake, not a reason to
+    # take the whole install down. The module stops; the run continues.
     error "Theme missing in repo: $THEME_SRC"
-    return 1
+    FM_MODULE_FAILED+=(Desktop)
+    return 0
 fi
 write_config_ensure "$THEME_DEST" "$(cat "$THEME_SRC")"
 
@@ -64,8 +70,13 @@ RestartSec=2"
 #    daemon never ends up running beside it.
 ui_step
 if systemctl --user show-environment >/dev/null 2>&1; then
-    ui_exec systemctl --user daemon-reload
-    ui_exec systemctl --user enable vicinae.service
+    # A user manager that cannot reload or enable the unit is a warning: the
+    # launcher still works when it is started by hand, and the unit can be
+    # enabled after login.
+    ui_exec systemctl --user daemon-reload || true
+    if ! ui_exec systemctl --user enable vicinae.service; then
+        warn "Could not enable vicinae.service — enable it after login"
+    fi
     # Starting needs a live user manager + session; enable alone is enough at
     # install time, the unit comes up on next login.
     systemctl --user restart vicinae.service >/dev/null 2>&1 || true
@@ -112,14 +123,18 @@ fi
 #     other active module installs it.
 
 ui_step
-dnf_install_missing "$CONTROL_CENTER_PKG"
+if ! dnf_install_missing "$CONTROL_CENTER_PKG"; then
+    warn "gnome-control-center could not be installed — see the install log"
+    FM_MODULE_FAILED+=(Desktop)
+fi
 # 7. Ghostty config. Colours are inline (Monochrome palette), so no theme file
 #    lookup can resolve to the wrong thing.
 ui_step
 if (( GHOSTTY_OK )); then
     if [[ ! -f "$GHOSTTY_CONFIG_SRC" ]]; then
         error "Ghostty config missing in repo: $GHOSTTY_CONFIG_SRC"
-        return 1
+        FM_MODULE_FAILED+=(Desktop)
+        return 0
     fi
     write_config_ensure "$GHOSTTY_CONFIG_DEST" "$(cat "$GHOSTTY_CONFIG_SRC")"
 fi
@@ -173,9 +188,12 @@ verify_desktop_env_install() {
         fi
     fi
 
+    # Warn and continue, never abort: a missing package or a config that did
+    # not validate must not take the rest of the workstation install down.
+    # The failures are reported above; the run continues.
     if [[ $failed -ne 0 ]]; then
-        error "Desktop layer verification failed. Check warnings above."
-        return 1
+        ui_note "${c_warn}⚠${c_reset} Desktop layer: verification found problems — see the warnings above"
+        return 0
     fi
 }
 

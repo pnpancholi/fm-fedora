@@ -29,6 +29,12 @@ fm_cleanup() {
 }
 trap fm_cleanup EXIT
 
+# Modules that could not be installed. A module that fails — a download that
+# timed out, a package that would not install — is reported and the run
+# continues: one broken piece must not take the whole workstation down with
+# it. The names are printed in the summary at the end.
+FM_MODULE_FAILED=()
+
 # Questions are saved to ~/.config/fm-fedora/install.conf. They are asked on
 # every run for now, including `fm upgrade`.
 ui_collect_answers
@@ -88,6 +94,19 @@ done
 
 ui_finish
 echo
+
+# The summary of what did not work. Printed before the final line, because a
+# run that reports "installed" while a piece is missing is a lie — and the
+# user needs to know exactly which piece to finish by hand.
+if (( ${#FM_MODULE_FAILED[@]} > 0 )); then
+    printf '%s⚠%s Some modules did not install completely:\n' "$c_warn" "$c_reset"
+    for name in "${FM_MODULE_FAILED[@]}"; do
+        printf '   • %s\n' "$name"
+    done
+    printf '  See %s for the details.\n' "$FM_UI_LOG"
+    echo
+fi
+
 if [[ "${FM_UPGRADE:-0}" == "1" ]]; then
     success "fm-fedora upgraded."
 else

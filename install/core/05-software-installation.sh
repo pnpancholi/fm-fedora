@@ -123,6 +123,12 @@ FM_SOFTWARE_KEYS=()
 FM_SOFTWARE_BINS=()
 FM_FAILED_SOFTWARE=()
 
+# The firefoxpwa runtime did not download. Tracked apart from
+# FM_FAILED_SOFTWARE: the web apps are installed and usable once the runtime
+# is in place, and the runtime is a download that can fail on a flaky link.
+# It is a warning, not a failed app.
+FM_FIREFOXPWA_RUNTIME_FAILED=0
+
 fm_record_failure() {
     FM_FAILED_SOFTWARE+=("$1")
     warn "Unable to install software: \"$1\""
@@ -345,7 +351,11 @@ if (( FM_FIREFOXPWA_OK )); then
     if firefoxpwa_runtime_install; then
         FM_FIREFOXPWA_RUNTIME_OK=1
     else
-        fm_record_failure "firefoxpwa runtime"
+        # Not a failed software install: the tool itself is installed and the
+        # web apps are created — only the runtime download did not complete.
+        # It is reported as a warning and can be finished later with
+        # `firefoxpwa runtime install`, so it stays out of the failure list.
+        FM_FIREFOXPWA_RUNTIME_FAILED=1
     fi
 else
     info "firefoxpwa not installed — skipping the runtime"
@@ -482,6 +492,11 @@ fi
 # Reports only what a block above actually attempted, so an unimplemented
 # block never fails the module. Warn-and-continue everywhere: a miss is a
 # warning plus a named failure, never an abort.
+#
+# The routine always returns 0. A user app that would not install — a browser
+# whose download failed, a runtime that timed out — must not take the whole
+# workstation install down with it; the failures are reported, and the run
+# continues. This is the same shape module 06's check has.
 verify_software_installation() {
     local failed=0 i name
 
@@ -522,6 +537,11 @@ verify_software_installation() {
     # and guessing at it is how a working system gets reported as broken.
     if (( ${FM_FIREFOXPWA_RUNTIME_OK:-0} )); then
         info "firefoxpwa runtime ready"
+    elif (( ${FM_FIREFOXPWA_RUNTIME_FAILED:-0} )); then
+        # The web apps are in place; only the runtime they run on is missing.
+        # A warning, not a failure — the download can be finished by hand.
+        warn "firefoxpwa runtime is not installed — the web apps will not open yet"
+        warn "  Run: firefoxpwa runtime install"
     fi
 
     # Web apps — each selected app must have an index entry of ours and a
@@ -712,9 +732,15 @@ verify_software_installation() {
         failed=1
     fi
 
+    # Warn and continue, never abort. The module's own contract says so, and
+    # it is what module 06 does: a missing user app — a browser that would
+    # not download, a runtime whose download timed out — must not take the
+    # whole workstation install down with it. The failures are already
+    # reported above and in the summary; the run continues and the user can
+    # finish the one broken piece by hand.
     if (( failed )); then
-        error "Software layer verification failed. Check warnings above."
-        return 1
+        ui_note "${c_warn}⚠${c_reset} Software layer: some user software did not install — see the warnings above"
+        return 0
     fi
     success "Software layer verified."
 }

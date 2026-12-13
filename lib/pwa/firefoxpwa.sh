@@ -169,28 +169,56 @@ firefoxpwa_install() {
 #
 # "already installed" counts as success: the runtime is installed once and
 # reused by every web app, including on later `fm upgrade` runs.
+#
+# The download is retried. It is a whole Firefox tarball from Mozilla over a
+# link that can be slow or briefly down, and one timed-out request must not
+# decide the outcome — the tool gives up on its own after ~30s. Each attempt
+# is a fresh request, so a retry costs a timeout and nothing else.
+#
+# A runtime that never lands is a warning, not a failure: the web apps can be
+# created and the runtime installed later with
+# `firefoxpwa runtime install`. The caller decides how to report it.
 firefoxpwa_runtime_install() {
-    local output rc=0
+    local output rc=0 attempt
+    local -a attempts=(1 2 3)
 
     if ! command -v "$FIREFOXPWA_BIN" >/dev/null 2>&1; then
         warn "firefoxpwa not found — cannot install the runtime"
         return 1
     fi
 
-    # The runtime is a full Firefox download that gets patched in place, so
-    # this takes a while. Its output goes to the install log.
-    output="$("$FIREFOXPWA_BIN" runtime install 2>&1)" || rc=$?
-    if [[ -n "$output" ]]; then
-        printf '%s\n' "$output" >> "${FM_UI_LOG:-$PWD/install.log}" 2>/dev/null || true
-    fi
+    for attempt in "${attempts[@]}"; do
+        # rc is reset every attempt: it is the status of *this* attempt, and a
+        # success after a failure must not be read as a failure.
+        rc=0
+        output="$("$FIREFOXPWA_BIN" runtime install 2>&1)" || rc=$?
+        if [[ -n "$output" ]]; then
+            printf '\n=== runtime install attempt %s ===\n%s\n' \
+                "$attempt" "$output" >> "${FM_UI_LOG:-$PWD/install.log}" 2>/dev/null || true
+        fi
 
-    if (( rc == 0 )) || [[ "$output" == *"already installed"* ]]; then
-        info "firefoxpwa runtime ready"
-        return 0
-    fi
+        if (( rc == 0 )) || [[ "$output" == *"already installed"* ]]; then
+            info "firefoxpwa runtime ready"
+            return 0
+        fi
+
+        # Only a network failure is worth retrying. Anything else — a missing
+        # profile, a broken install, a rejected request — will fail the same
+        # way three times, and three slow failures help nobody.
+        if [[ "$output" != *"timed out"* && "$output" != *"error sending request"* \
+              && "$output" != *"connection"* && "$output" != *"Failed to download"* ]]; then
+            break
+        fi
+
+        if (( attempt < ${#attempts[@]} )); then
+            warn "firefoxpwa runtime download failed — retrying (${attempt}/${#attempts[@]})"
+            sleep 5
+        fi
+    done
 
     warn "firefoxpwa runtime install failed:"
     warn "  ${output}"
+    warn "  The web apps are installed; run 'firefoxpwa runtime install' to finish the runtime."
     return 1
 }
 
